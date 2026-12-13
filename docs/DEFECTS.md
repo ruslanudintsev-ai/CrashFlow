@@ -202,7 +202,7 @@ and `::test_worker_acknowledges_a_cancellation`.
 
 ---
 
-## 2. CLI defects
+## 2. CLI and CI defects
 
 ### D12 — Shared options were rejected before the subcommand
 
@@ -235,6 +235,22 @@ code 2.
 
 Pinned by `tests/test_cli.py::test_cancel_unknown_task_exits_non_zero` and
 `::test_add_rejects_an_unknown_dependency`.
+
+### D17 — The chaos CI job could not run pytest
+
+The first CI run on the published repository failed: all six test-matrix jobs
+passed, but the `load` job died with `No module named pytest`. Its install step
+used `python -m pip install -e .`, which installs the engine and nothing else,
+while only the `test` job installed the `dev` extra that provides pytest. The
+upload step then failed too, because the report it looks for had never been
+written.
+
+Nothing in the test suite could see this: the workflow is not exercised by any
+test, and the job had never run anywhere before it ran on GitHub. Fixed by
+installing `.[dev]` in the `load` job, and pinned by
+`tests/test_ci_config.py`, which reads the workflow and fails if any job that
+invokes `pytest` does not install the dev extra — verified to fail against the
+broken version of the file.
 
 ---
 

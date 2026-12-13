@@ -95,6 +95,7 @@ python -m pytest --durations=10
 | `test_cli.py` | every subcommand and its exit codes |
 | `test_crash_recovery.py` | real subprocesses killed hard; `crash_before_apply` / `crash_after_apply` |
 | `test_load.py` | a scaled-down chaos run inside the suite |
+| `test_ci_config.py` | the workflow file itself: every job that runs pytest installs it |
 
 ---
 
@@ -122,7 +123,7 @@ All 11 audit checks pass (`ok: true`), including `no_lost_tasks`,
 `no_ledger_drift`, `every_expected_effect_applied`, `ledger_matches_the_plan`
 and `nothing_left_blocked`.
 
-The test suite is **253 tests**, all passing (`python -m pytest`, 129.8 s).
+The test suite is **257 tests**, all passing (`python -m pytest`, ≈ 130 s).
 
 ---
 
