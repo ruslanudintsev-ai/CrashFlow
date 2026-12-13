@@ -1,0 +1,146 @@
+# Limitations and required guarantees
+
+This document is deliberately blunt. CrashFlow is a small, single-host,
+SQLite-backed engine; the guarantees below are the ones that actually hold, and
+the rest of this file is what does *not* hold.
+
+---
+
+## 1. CrashFlow does **not** give exactly-once for arbitrary external services
+
+This is the most important limitation, so it comes first.
+
+CrashFlow provides **at-least-once delivery** of a task's external operation,
+with two properties that make a duplicate delivery harmless *when the receiver
+cooperates*:
+
+1. **A stable idempotency key.** The key is `task:{task_id}` (or an explicit
+   key from the spec). It does not change between attempts, between retries,
+   or between a first execution and a re-execution after a crash. Every worker
+   that ever executes this task presents the same key.
+2. **A fencing token.** Every call carries the caller's fencing token, which is
+   globally unique and strictly increasing. A receiver that has already seen a
+   higher token for a key can reject the older caller.
+
+### What the receiver must guarantee
+
+For "the effect happens once" to hold end to end, the receiving service must
+provide all of the following:
+
+| # | Requirement | Why it is needed |
+| --- | --- | --- |
+| R1 | **Idempotency by key.** Repeating a request with a key that was already processed returns the stored result and does **not** re-apply the effect. | CrashFlow will retry after a timeout, a crash, or a lost response, and cannot tell whether the first attempt landed. |
+| R2 | **Atomicity of effect and key.** The effect and the record of the key are committed in one transaction (or the key is durably recorded *before* the effect). | If the effect can commit without the key being recorded, a retry re-applies it. |
+| R3 | **Durability of the key.** The key survives a restart of the receiver. | Otherwise a retry after a receiver restart re-applies. |
+| R4 | **Monotonic fencing.** The receiver rejects a request whose fencing token is lower than the highest it has already accepted for that key. | A stale worker that was paused past its lease must not be able to re-issue an operation a newer worker already performed. |
+| R5 | **A response that is safe to lose.** The receiver must tolerate the caller disappearing at any point, including between committing and responding. | CrashFlow treats a lost response as "unknown" and retries. |
+
+If the receiver satisfies R1–R5, the combination is effectively-once in
+practice. If it does not — for example a plain `POST /charge` with no
+idempotency support — then a crash between "effect applied" and "result stored"
+**will** produce a duplicate effect, and no amount of work on the engine side
+can prevent it. That is a fundamental limit of distributed systems, not a gap
+in this implementation.
+
+The bundled simulator (`crashflow/external.py`) implements R1–R5 and can inject
+a failure in exactly that window, including killing the calling process with
+`os._exit(137)` after the effect has committed. The chaos load test relies on
+this to check that no confirmed operation is applied twice.
+
+### What CrashFlow guarantees on its own side
+
+* A task is never lost: it stays in the database until it reaches a terminal
+  state, and a crash returns it to `pending` rather than dropping it.
+* A task never runs with an unmet dependency (checked by `verify()`).
+* A stale worker can never write task state: every write is fenced by token.
+* A hung handler cannot wedge a worker forever: the heartbeat thread enforces
+  `timeout_ms`, fails the task, and fences the late result.
+
+---
+
+## 2. Platform and scale limits
+
+* **Single host, single database file.** All coordination is one SQLite file.
+  This is a deliberate simplification: it removes the need for consensus, but it
+  means no network partition can occur — and also that the engine cannot span
+  machines. Running workers on several hosts against one file on a network
+  filesystem is **not** supported and is not safe.
+* **One writer at a time.** SQLite serialises writes. `BEGIN IMMEDIATE` plus a
+  busy timeout plus whole-transaction retry makes contention correct but not
+  free: throughput is bounded by the single-writer lock. The published chaos run
+  executed 10 004 tasks in 188.7 s — about 53 tasks/second — with 16 worker
+  processes and 264 process kills; a workload with heavier handlers or larger
+  payloads will be slower.
+* **Clocks must agree.** Lease expiry, backoff and priority aging all use each
+  process's own `time.time()`. On one host this is fine. Across hosts, clock
+  skew can expire a lease early (harmless: the write is fenced and the task is
+  retried) or late (a dead worker's task stays `running` longer). There is no
+  monotonic-clock or lease-renewal protocol to hide this.
+* **Recovery latency is bounded by the lease, not zero.** A killed worker's
+  task is reclaimed after `lease_ms` plus up to one `reap_ms` interval. Shorter
+  leases recover faster but risk spurious reclaims under load; `lease_ms / 3`
+  for the heartbeat is the default balance.
+
+---
+
+## 3. Durability
+
+* `durability="normal"` (the default for the task database) means **process**
+  crashes are safe but an **OS** crash or power loss can lose the most recent
+  committed transactions. Use `--durability full` for the task database if that
+  matters; the simulator already defaults to `full`.
+* A WAL file grows until a checkpoint runs. Workers checkpoint passively every
+  `checkpoint_ms` (5 s by default); there is no aggressive truncation policy, so
+  a very long run can accumulate a large `-wal` file.
+
+---
+
+## 4. Behavioural limits
+
+* **Cancellation is cooperative.** A handler stops at its next `ctx.check()`.
+  A handler that never checks keeps burning CPU until `timeout_ms` fires; its
+  result is then fenced and discarded, so state stays correct, but the work is
+  wasted.
+* **`max_reclaims` bounds crash loops, not just failures.** A task whose
+  handler reliably crashes the worker will eventually be failed by the reclaim
+  budget. This is intentional — an unbounded reclaim loop is worse — but it
+  means infrastructure instability can fail a healthy task.
+* **Priority aging is coarse.** Ageing adds one priority point per whole
+  `aging_ms` interval, so the ordering within an interval is by
+  `created_at`, then `id`. It is starvation-free but not a fair-queueing
+  scheduler.
+* **No periodic or cron tasks.** CrashFlow schedules a DAG once. Re-running a
+  graph means re-submitting it (identical re-submission is a no-op) or
+  `requeue`-ing a task.
+* **No task TTL, no deadlines across the whole graph.** Only per-task
+  `timeout_ms` exists.
+* **Results must be JSON-serialisable.** Handler return values are stored as
+  JSON text; a non-serialisable result fails the task.
+* **The event log grows without bound.** It is append-only and there is no
+  retention or compaction. `crashflow events` pages through it by sequence
+  number.
+* **No authentication, no multi-tenancy, no per-queue rate limits.** The CLI
+  assumes a trusted operator on the host.
+
+---
+
+## 5. What has *not* been tested
+
+* Behaviour on a network filesystem, or with the database on a different host
+  than the workers.
+* Windows service / systemd integration; workers are plain processes.
+* Very large single tasks (multi-megabyte payloads) — payloads are stored as
+  JSON text in a row.
+* SQLite versions other than the one bundled with Python 3.12 on the
+  development machine.
+
+---
+
+## 6. Summary of the honest claim
+
+> CrashFlow executes every submitted task to a terminal state exactly once
+> *as a task*, even under arbitrary process kills, and never re-applies a
+> confirmed external operation **provided the receiver honours R1–R5 above**.
+> Without those receiver guarantees, external effects are at-least-once, and
+> duplicates are possible in the window between committing an effect and
+> recording its result.

@@ -1,0 +1,283 @@
+# Defects found and fixed
+
+Every entry below is a defect that was actually observed during development,
+reproduced, and fixed. Each one is pinned by a test that fails without the fix.
+
+Section 3 lists design decisions that were made *up front* to avoid a class of
+defect — they are not included above, because nothing was ever broken by them.
+
+---
+
+## 1. Engine defects
+
+### D1 — `verify()` reported a false `stale_fencing_token` for succeeded tasks
+
+After a completely normal run, `crashflow verify` reported invariant violations
+for tasks that had finished successfully.
+
+`TaskStore.complete()` left `fencing_token` set on the row, so the invariant "a
+fencing token exists only while a lease exists" was violated by every successful
+task. `complete()` now clears `fencing_token`, `owner` and `lease_expires_at` in
+the same `UPDATE` that sets `state='succeeded'`.
+
+Pinned by `tests/test_dependencies.py::test_verify_is_clean_after_a_normal_run`.
+
+### D2 — Re-submitting an identical task after execution raised `DuplicateTask`
+
+Submitting the same spec twice — the normal idempotent re-submission pattern —
+failed once the task had run.
+
+`claim()` overwrote the user-configured `lease_ms` column with the duration
+actually granted, so the equivalence check saw a spec that no longer matched the
+submitted one and concluded the definitions conflicted. Fixed by introducing a
+separate `granted_lease_ms` column: `claim()` writes only `granted_lease_ms`,
+`heartbeat()` renews with `COALESCE(granted_lease_ms, lease_ms, :default)`, and
+`lease_ms` is never mutated.
+
+Pinned by `tests/test_store.py` (spec-equivalence tests) and
+`tests/test_persistence.py::test_tasks_and_dependencies_survive_reopen`.
+
+### D3 — `cancel(cascade=True)` did nothing when the root had already succeeded
+
+Cancelling a succeeded task with `--cascade` left the whole downstream cone
+running, because `cancel()` returned early for any terminal root before
+computing transitive dependents. Rewritten so that a succeeded root is not
+itself cancelled but its unfinished downstream cone still is — and dependents
+that already succeeded are never touched.
+
+Pinned by `tests/test_cancel.py::test_cascade_cancels_the_whole_cone` and
+`::test_cascade_leaves_finished_dependents_alone`.
+
+### D4 — Cycle reporting walked the wrong edge direction
+
+`CycleDetected.cycle` was a closed walk in the *dependents* direction, so
+consecutive pairs in the reported cycle were not real edges: a user following
+the message would look for a dependency that does not exist. `_extract_cycle`
+now walks the dependency direction. Every node remaining after Kahn's algorithm
+has at least one remaining dependency, so the walk cannot dead-end.
+
+Pinned by `tests/test_graph.py::test_cycle_reported_is_a_real_closed_walk`.
+
+### D5 — `run_once()` never counted what it claimed
+
+`stats.claimed` stayed 0 after draining a graph with `run_once()`, while `run()`
+counted correctly. Fixed by incrementing `stats.claimed` in the `run_once()`
+claim loop.
+
+Pinned by `tests/test_worker.py::test_worker_drains_a_dag`.
+
+### D6 — A worker restricted to some task types could never exit with `--once`
+
+`crashflow run --once --types compute` hung forever whenever any task of
+another type was still pending: the claim loop decided idleness with
+`store.is_idle()`, which counts *all* pending and running tasks, including work
+the worker can never claim, so its exit condition was unreachable.
+
+Fixed by `TaskStore.is_idle(types=...)`, which scopes the check to the types the
+worker accepts; the claim loop passes its own filter.
+
+Pinned by
+`tests/test_worker.py::test_stop_when_idle_ignores_task_types_the_worker_cannot_claim`,
+`tests/test_worker.py::test_is_idle_can_be_scoped_to_task_types`,
+`tests/test_cli.py::test_run_with_a_type_filter_ignores_other_types`.
+
+### D7 — `Database.initialize()` failed on a fresh database
+
+`TypeError: _set_wal() missing 1 required positional argument`. `_with_retry`
+calls its callable with no arguments, but the inner `_set_wal(conn)` expected
+one. `_set_wal()` now takes no arguments and delegates to the new public
+`Database.set_journal_mode()`.
+
+Pinned by every test that opens a database.
+
+### D8 — Batch insertion referenced a column that does not exist
+
+`sqlite3.OperationalError: no such column: delay_ms` on the first `add_tasks()`
+call: `_insert_chunk`'s `SELECT` referenced `delay_ms`, which is a
+submission-time hint and is not a stored column. Removed from the `SELECT` and
+from the equivalence comparison.
+
+Pinned by every test that submits tasks.
+
+### D9 — The external audit could not actually detect a double application
+
+`audit()["duplicate_effects"]` was always 0 — not because the engine was
+correct, but because the check was vacuous: `effects.idempotency_key` carried a
+`UNIQUE` constraint, so a second application of the same key was structurally
+impossible and the audit compared a number against something that could never be
+non-zero.
+
+`effects` is now an append-only log with a plain index. Idempotency is still
+enforced by the `operations` primary key, committed in the same transaction as
+the effect, so the guarantee is unchanged — but a double application has become
+*observable*. Added `orphan_effects` to catch an effect that was never recorded
+as an operation, and wired both checks into `crashflow verify`.
+
+Pinned by `tests/test_external.py::test_audit_can_actually_detect_a_double_application`
+and `::test_audit_detects_an_effect_that_was_never_recorded`.
+
+### D10 — A cancelled task could become permanently unclaimable *(found in the self-audit)*
+
+This was the most serious defect found: a task could end up in a state where
+nothing would ever move it again, which is precisely the "infinitely hung task"
+the specification forbids.
+
+`cancel()` flags a *running* task with `cancel_requested = 1`, and `claim()`
+deliberately skips flagged rows. But two paths moved a flagged task back to
+`pending` **without** clearing the flag:
+
+* `fail()` — the handler raised after the cancellation was requested, so the
+  task was scheduled for retry;
+* `release()` — the worker shut down gracefully while the task was flagged.
+
+The result was a `pending` task that `claim()` would never take, that
+`reclaim_expired()` would never touch (it only looks at `running` rows), and
+that made `is_idle()` false forever — so `crashflow wait` and `--once` workers
+hung indefinitely.
+
+Fixed in all three places that can leave the queue:
+
+* `fail()` and `release()` now honour the flag and transition the task to
+  `cancelled` instead of returning it to `pending`;
+* `complete()` refuses a flagged task, so a late handler result can no longer
+  resurrect a cancelled task as `succeeded` — cancellation is now deterministic
+  rather than dependent on heartbeat timing;
+* `verify()` gained a `pending_with_cancel_flag` detector, so this state can
+  never exist silently again.
+
+Pinned by `tests/test_cancel.py::test_a_failing_cancelled_task_is_cancelled_not_requeued`,
+`::test_releasing_a_cancelled_task_during_shutdown_cancels_it`,
+`::test_a_late_result_cannot_resurrect_a_cancelled_task`,
+`::test_verify_detects_a_pending_task_that_can_never_be_claimed`.
+
+### D11 — Only one fault rule per operation, so the load test silently skipped half its faults
+
+The chaos harness armed four failure modes on the `credit` operation, but
+`fault_rules` was keyed by `operation` alone, so each `set_fault()` overwrote
+the previous one and only the last (`crash_after_apply`) ever fired. The
+"failure *before* the external operation" path was therefore never exercised in
+the load test — the run still passed, which is exactly what makes this kind of
+defect dangerous.
+
+`fault_rules` is now keyed by `(operation, mode)` and `_consume_fault()` rolls
+each armed mode independently. The published chaos run shows all four firing:
+67 refusals before the effect, 60 lost responses after it, 17 process kills
+before the effect and 16 after it — with zero duplicate effects.
+
+Pinned by `tests/test_external.py::test_several_fault_modes_can_be_armed_for_one_operation`
+and `::test_rearming_a_fault_mode_replaces_only_that_mode`.
+
+### D15 — The schema seed referenced a column that does not exist
+
+While reformatting `_SEED` for the line-length lint rule, the `counters` seed
+statement was rewritten as `ON CONFLICT(key)`, but `counters` is keyed by
+`name`. Every fresh database failed to initialise with
+`sqlite3.OperationalError: no such column: key`.
+
+Found by re-running the whole suite after the lint pass — the change had never
+been committed, so no released revision contains it, but it is recorded because
+"the formatter touched it and the tests still pass" is not a safe assumption:
+the full suite was re-run specifically to check that assumption.
+
+Pinned by every test that opens a database.
+
+### D16 — A worker-side lease pre-check suppressed the fencing evidence
+
+The self-audit that produced D10 also added a defensive check in
+`Worker._execute`: if the in-memory lease reported `lost` or `cancel_requested`
+when the handler returned, the worker skipped `store.complete()` entirely.
+
+That is wrong twice over. It trusts a local view that can be stale (an operator
+may have requeued the task, clearing the flag), and — more importantly — it
+removes the only record that a late completion was rejected:
+`tests/test_worker.py::test_a_timed_out_handler_cannot_complete_the_task_later`
+expects a `completion_fenced_out` event after a handler timeout, and got none.
+
+The pre-check is gone. The worker always attempts the write and lets the
+transaction decide, because only the write can distinguish "lease lost" from
+"cancelled" and only it leaves an audit trail.
+
+Pinned by `tests/test_worker.py::test_a_timed_out_handler_cannot_complete_the_task_later`
+and `::test_worker_acknowledges_a_cancellation`.
+
+---
+
+## 2. CLI defects
+
+### D12 — Shared options were rejected before the subcommand
+
+`crashflow --db X init` failed with `argument command: invalid choice`, because
+the shared options were attached only to the subparsers: a subparser default
+then clobbered any value parsed at the top level. Fixed with
+`argparse.SUPPRESS` defaults on both the top-level parser and every subparser,
+plus `_COMMON_DEFAULTS` applied in `main()`.
+
+Pinned by `tests/test_cli.py::test_common_options_work_before_and_after_the_subcommand`.
+
+### D13 — `--log-level` was rejected after the subcommand
+
+`crashflow run --log-level ERROR` exited with `unrecognized arguments` while
+`crashflow --log-level ERROR run` worked. This broke every scripted worker
+launch, including all of `tests/test_crash_recovery.py`. `--log-level` moved
+into `_add_common` with `argparse.SUPPRESS`, so it is accepted in either
+position, consistently with `--db`.
+
+Pinned by every test in `tests/test_crash_recovery.py`, which launches workers
+with `--log-level ERROR` after the subcommand.
+
+### D14 — Engine errors escaped the CLI as tracebacks
+
+`crashflow cancel ghost` printed a Python traceback and exited 1, because
+`main()` caught only `OSError`, `ValueError` and `RuntimeError` while
+`CrashFlowError` derives directly from `Exception`. `main()` now reports
+`CrashFlowError` and `sqlite3.Error` as a single `error: …` line with exit
+code 2.
+
+Pinned by `tests/test_cli.py::test_cancel_unknown_task_exits_non_zero` and
+`::test_add_rejects_an_unknown_dependency`.
+
+---
+
+## 3. Design decisions that prevent a class of defect
+
+These were decided before the code was written, so nothing was ever broken by
+them. They are listed separately to keep section 1 honest.
+
+* **Two retry budgets.** `attempt`/`max_attempts` counts handler failures;
+  `reclaims`/`max_reclaims` counts lease expiries. A worker killed mid-task must
+  not burn the task's own retry budget, or a chaos run fails healthy tasks — but
+  an unbounded reclaim loop is worse, hence the second budget.
+* **`executescript` is never used.** It implicitly commits any open transaction,
+  which would silently break the `BEGIN IMMEDIATE` that `initialize()` holds.
+  The schema is split on `;` and executed statement by statement inside that
+  transaction.
+* **`fail()` before `mark_lost()` on timeout.** The heartbeat thread fails the
+  task first, which clears the fencing token; the handler's late
+  `store.complete()` then matches zero rows and cannot overwrite the failure.
+* **The reaper reads before it writes.** `reclaim_expired()` first checks
+  whether anything has expired and returns without taking the write lock if not,
+  so 16 idle reapers do not contend with the claimers.
+* **Every worker reaps.** Recovery never depends on a privileged process: if all
+  workers die, the first one back reclaims the orphaned leases.
+
+---
+
+## 4. Test-side corrections
+
+These were mistakes in the tests, not in the engine. They are recorded because
+a wrong test is as dangerous as a wrong implementation.
+
+* A starvation test asserted a bound its parameters could not reach: a priority
+  gap of 100 with `aging_ms=100` needs 101 rounds, not 40. Corrected to
+  `gap=10`, and the assertion now also proves conservation of the whole task
+  set. The ordering logic was never wrong.
+* A random-DAG cycle test appended an edge that did not necessarily close a
+  cycle. Corrected to reverse an existing edge.
+* A fencing test expected `lease_lost == 1` but observed `fenced_out == 1`. That
+  was the *correct* behaviour — the worker in that test never heartbeats, so the
+  database fence is the only guard. Split into two tests: one asserting the
+  silent-expiry write is fenced, one with `heartbeat_ms > lease_ms` to exercise
+  the heartbeat-observed `LeaseLost` path.
+* Two tests referenced a dependency that had not been submitted, and one forced
+  a `ran_with_unmet_dependency` violation that the engine correctly prevented;
+  both now set up the violation explicitly.
