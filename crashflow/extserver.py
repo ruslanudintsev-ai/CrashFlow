@@ -70,7 +70,9 @@ class HttpExternalClient:
             # The effect may already be committed on the far side. The caller
             # must retry with the same idempotency key, so this maps to the
             # retryable error rather than to a hard failure.
-            raise ExternalUnavailable(f"transport failure talking to external service: {exc}") from exc
+            raise ExternalUnavailable(
+                f"transport failure talking to external service: {exc}"
+            ) from exc
 
 
 def _safe_json(raw: bytes) -> dict[str, Any]:
@@ -85,7 +87,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "CrashFlowExternalSimulator/1.0"
 
-    def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
+    def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003, ARG002
         return  # keep the test output clean
 
     def _respond(self, status: int, payload: dict) -> None:
@@ -126,7 +128,12 @@ class _RequestHandler(BaseHTTPRequestHandler):
         except StaleFencingToken as exc:
             self._respond(
                 409,
-                {"error": "stale_fencing_token", "key": exc.key, "token": exc.token, "seen": exc.seen},
+                {
+                    "error": "stale_fencing_token",
+                    "key": exc.key,
+                    "token": exc.token,
+                    "seen": exc.seen,
+                },
             )
         except ExternalUnavailable as exc:
             self._respond(503, {"error": "unavailable", "detail": str(exc)})
@@ -169,7 +176,7 @@ class ExternalHTTPServer:
         host, port = self._httpd.server_address[:2]
         return f"http://{host}:{port}"
 
-    def start(self) -> "ExternalHTTPServer":
+    def start(self) -> ExternalHTTPServer:
         self._thread = threading.Thread(
             target=self._httpd.serve_forever, name="external-http", daemon=True
         )
@@ -186,7 +193,7 @@ class ExternalHTTPServer:
             self._thread.join(timeout=5)
             self._thread = None
 
-    def __enter__(self) -> "ExternalHTTPServer":
+    def __enter__(self) -> ExternalHTTPServer:
         return self.start()
 
     def __exit__(self, *exc: object) -> None:

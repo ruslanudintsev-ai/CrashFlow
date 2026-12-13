@@ -113,6 +113,40 @@ def test_audit_reports_a_clean_ledger(ext_service):
     assert audit["calls"] == {"applied": 20}
 
 
+def test_audit_can_actually_detect_a_double_application(ext_service):
+    """The duplicate check must be a real detector, not a tautology.
+
+    The effect log has no uniqueness constraint precisely so that a second
+    application of the same key is observable. Here one is injected by hand,
+    bypassing the idempotency path entirely.
+    """
+    ext_service.apply(
+        idempotency_key="k", fencing_token=1, operation="credit",
+        params={"account": "alice", "amount": 10},
+    )
+    ext_service.db.execute(
+        "INSERT INTO effects(idempotency_key, operation, account, amount, applied_at)"
+        " VALUES ('k', 'credit', 'alice', 10, 0)"
+    )
+    ext_service.db.execute("UPDATE ledgers SET balance = balance + 10 WHERE account = 'alice'")
+    audit = ext_service.audit()
+    assert audit["duplicate_effects"] == 1
+    assert audit["operations"] == 1
+    assert audit["effects"] == 2
+    assert audit["ledger"] == {"alice": 20}
+    assert audit["orphan_effects"] == 0
+
+
+def test_audit_detects_an_effect_that_was_never_recorded(ext_service):
+    ext_service.db.execute(
+        "INSERT INTO effects(idempotency_key, operation, account, amount, applied_at)"
+        " VALUES ('ghost', 'credit', 'alice', 10, 0)"
+    )
+    audit = ext_service.audit()
+    assert audit["orphan_effects"] == 1
+    assert audit["operations"] == 0
+
+
 # ------------------------------------------------------------------- fault rules
 
 
@@ -204,6 +238,44 @@ def test_fault_rules_are_per_operation(ext_service):
     assert ext_service.apply(idempotency_key="n", fencing_token=1, operation="noop")["ok"]
     with pytest.raises(ExternalUnavailable):
         ext_service.apply(idempotency_key="c", fencing_token=1, operation="credit")
+
+
+def test_several_fault_modes_can_be_armed_for_one_operation(ext_path):
+    """A load test needs failures before *and* after the effect at once."""
+    service = ExternalService(ext_path, rng=random.Random(11))
+    try:
+        service.set_fault("credit", "unavailable_before_apply", probability=0.5)
+        service.set_fault("credit", "error_after_apply", probability=0.5)
+        outcomes = {"applied": 0, "unavailable": 0, "response_lost": 0}
+        for index in range(60):
+            try:
+                service.apply(
+                    idempotency_key=f"k{index}", fencing_token=1, operation="credit",
+                    params={"account": "alice", "amount": 1},
+                )
+                outcomes["applied"] += 1
+            except ExternalUnavailable:
+                outcomes["unavailable"] += 1
+        calls = service.audit()["calls"]
+        outcomes["response_lost"] = calls.get("response_lost", 0)
+        assert outcomes["unavailable"] > 0
+        assert outcomes["response_lost"] > 0
+        assert outcomes["applied"] > 0
+        assert service.audit()["duplicate_effects"] == 0
+    finally:
+        service.close()
+
+
+def test_rearming_a_fault_mode_replaces_only_that_mode(ext_service):
+    ext_service.set_fault("noop", "unavailable_before_apply", remaining=1)
+    ext_service.set_fault("noop", "error_after_apply", remaining=1)
+    # Re-arming one mode must not disturb the other: there is still exactly one
+    # rule per mode, and each fires exactly once.
+    ext_service.set_fault("noop", "unavailable_before_apply", remaining=1)
+    for _ in range(2):
+        with pytest.raises(ExternalUnavailable):
+            ext_service.apply(idempotency_key="k", fencing_token=1, operation="noop")
+    assert ext_service.apply(idempotency_key="k", fencing_token=1, operation="noop")["ok"]
 
 
 def test_invalid_fault_configuration(ext_service):

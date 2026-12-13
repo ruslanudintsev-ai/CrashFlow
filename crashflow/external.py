@@ -20,6 +20,12 @@ CrashFlow's guarantees to hold)
 * A call carrying a fencing token lower than the highest already seen for that
   key is rejected with :class:`StaleFencingToken`.
 
+``effects`` is deliberately an append-only log with **no** uniqueness constraint
+on the key: idempotency is enforced by the ``operations`` primary key, so a
+double application must remain *possible to observe* rather than structurally
+impossible. That is what makes ``audit()['duplicate_effects']`` a real check
+instead of a tautology.
+
 CrashFlow does not and cannot claim exactly-once against an arbitrary service.
 See ``docs/LIMITATIONS.md``.
 """
@@ -61,13 +67,14 @@ _SCHEMA = (
     """
     CREATE TABLE IF NOT EXISTS effects (
         id              INTEGER PRIMARY KEY AUTOINCREMENT,
-        idempotency_key TEXT NOT NULL UNIQUE,
+        idempotency_key TEXT NOT NULL,
         operation       TEXT NOT NULL,
         account         TEXT,
         amount          INTEGER NOT NULL,
         applied_at      INTEGER NOT NULL
     )
     """,
+    "CREATE INDEX IF NOT EXISTS idx_effects_key ON effects(idempotency_key)",
     """
     CREATE TABLE IF NOT EXISTS ledgers (
         account TEXT PRIMARY KEY,
@@ -86,10 +93,11 @@ _SCHEMA = (
     """,
     """
     CREATE TABLE IF NOT EXISTS fault_rules (
-        operation   TEXT PRIMARY KEY,
+        operation   TEXT NOT NULL,
         mode        TEXT NOT NULL,
         remaining   INTEGER,
-        probability REAL NOT NULL DEFAULT 1.0
+        probability REAL NOT NULL DEFAULT 1.0,
+        PRIMARY KEY (operation, mode)
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_calls_outcome ON calls(outcome)",
@@ -146,6 +154,12 @@ class ExternalService:
         remaining: int | None = None,
         probability: float = 1.0,
     ) -> None:
+        """Arm a fault for ``operation``.
+
+        Rules are keyed by ``(operation, mode)``, so several different failure
+        modes can be armed for the same operation at once; each is rolled
+        independently and the first one that fires wins.
+        """
         if mode not in FAULT_MODES:
             raise ValueError(f"unknown fault mode {mode!r}; expected one of {sorted(FAULT_MODES)}")
         if not 0.0 < probability <= 1.0:
@@ -153,8 +167,8 @@ class ExternalService:
         self.db.execute(
             "INSERT INTO fault_rules(operation, mode, remaining, probability)"
             " VALUES (?, ?, ?, ?)"
-            " ON CONFLICT(operation) DO UPDATE SET mode = excluded.mode,"
-            " remaining = excluded.remaining, probability = excluded.probability",
+            " ON CONFLICT(operation, mode) DO UPDATE SET remaining = excluded.remaining,"
+            " probability = excluded.probability",
             (operation, mode, remaining, probability),
         )
 
@@ -163,28 +177,36 @@ class ExternalService:
 
     def _consume_fault(self, operation: str) -> str | None:
         def body(conn: sqlite3.Connection) -> str | None:
-            row = conn.execute(
-                "SELECT mode, remaining, probability FROM fault_rules WHERE operation = ?",
+            rows = conn.execute(
+                "SELECT mode, remaining, probability FROM fault_rules"
+                " WHERE operation = ? ORDER BY mode",
                 (operation,),
-            ).fetchone()
-            if row is None:
-                return None
-            if self._rng.random() > row["probability"]:
-                return None
-            remaining = row["remaining"]
-            if remaining is None:
+            ).fetchall()
+            for row in rows:
+                if self._rng.random() > row["probability"]:
+                    continue
+                remaining = row["remaining"]
+                if remaining is not None and remaining <= 0:
+                    conn.execute(
+                        "DELETE FROM fault_rules WHERE operation = ? AND mode = ?",
+                        (operation, row["mode"]),
+                    )
+                    continue
+                if remaining is None:
+                    return row["mode"]
+                if remaining == 1:
+                    conn.execute(
+                        "DELETE FROM fault_rules WHERE operation = ? AND mode = ?",
+                        (operation, row["mode"]),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE fault_rules SET remaining = remaining - 1"
+                        " WHERE operation = ? AND mode = ?",
+                        (operation, row["mode"]),
+                    )
                 return row["mode"]
-            if remaining <= 0:
-                conn.execute("DELETE FROM fault_rules WHERE operation = ?", (operation,))
-                return None
-            if remaining == 1:
-                conn.execute("DELETE FROM fault_rules WHERE operation = ?", (operation,))
-            else:
-                conn.execute(
-                    "UPDATE fault_rules SET remaining = remaining - 1 WHERE operation = ?",
-                    (operation,),
-                )
-            return row["mode"]
+            return None
 
         return self.db.write(body)
 
@@ -332,6 +354,11 @@ class ExternalService:
             " LEFT JOIN effects e ON e.idempotency_key = o.idempotency_key"
             " WHERE e.id IS NULL"
         )["n"]
+        orphan_effects = self.db.query_one(
+            "SELECT COUNT(*) AS n FROM effects e"
+            " LEFT JOIN operations o ON o.idempotency_key = e.idempotency_key"
+            " WHERE o.idempotency_key IS NULL"
+        )["n"]
         ledger = {
             r["account"]: r["balance"]
             for r in self.db.query("SELECT account, balance FROM ledgers ORDER BY account")
@@ -360,6 +387,7 @@ class ExternalService:
             "effects": effects,
             "duplicate_effects": duplicate_effects,
             "missing_effects": missing_effects,
+            "orphan_effects": orphan_effects,
             "ledger": ledger,
             "expected_ledger": expected,
             "ledger_drift": drift,
