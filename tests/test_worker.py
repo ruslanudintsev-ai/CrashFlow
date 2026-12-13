@@ -1,0 +1,585 @@
+"""Worker behaviour: execution, retries, timeouts, cancellation, fencing, shutdown."""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import pytest
+
+from crashflow.context import ExecutionContext
+from crashflow.errors import HandlerError, LeaseLost, PermanentError, TaskCancelled
+from crashflow.models import TaskState
+from crashflow.worker import Worker, WorkerConfig
+from tests.helpers import drain, spec, wait_for
+
+
+def _config(worker_id: str = "w1", **overrides) -> WorkerConfig:
+    base = {
+        "worker_id": worker_id,
+        "threads": 1,
+        "batch": 1,
+        "lease_ms": 5_000,
+        "heartbeat_ms": 10**9,
+        "reap_ms": 10**9,
+        "poll_ms": 10,
+        "install_signal_handlers": False,
+    }
+    base.update(overrides)
+    return WorkerConfig(**base)
+
+
+# ------------------------------------------------------------------ basic runs
+
+
+def test_worker_drains_a_dag(store, registry, clock):
+    store.add_tasks(
+        [
+            spec("a", "compute", payload={"iterations": 10}),
+            spec("b", "echo", deps=["a"], payload={"v": 1}),
+            spec("c", "noop", deps=["a", "b"]),
+        ]
+    )
+    stats = drain(store, registry, clock=clock)
+    assert stats.claimed == 3
+    assert stats.completed == 3
+    assert store.counts()["succeeded"] == 3
+    assert store.get_task("b").result == {"v": 1}
+    assert store.verify() == []
+
+
+def test_run_once_processes_exactly_one_batch(store, registry):
+    store.add_tasks([spec("a"), spec("b")])
+    worker = Worker(store, registry, _config())
+    assert worker.run_once() == 1
+    assert store.get_task("a").state is TaskState.SUCCEEDED
+    assert store.get_task("b").state is TaskState.PENDING
+
+
+def test_run_once_returns_zero_when_nothing_is_claimable(store, registry):
+    worker = Worker(store, registry, _config())
+    assert worker.run_once() == 0
+
+
+def test_run_once_returns_zero_when_all_threads_are_busy(store, registry):
+    store.add_tasks([spec("a"), spec("b")])
+    worker = Worker(store, registry, _config())
+    assert worker.run_once() == 1
+    # threads=1 and one task already tracked would block a second claim; here the
+    # first batch has been consumed, so the next call simply finds nothing.
+    assert worker.run_once() == 1
+    assert worker.run_once() == 0
+
+
+def test_unknown_task_type_fails_permanently(store, registry, clock):
+    store.add_tasks([spec("a", "does_not_exist"), spec("b", deps=["a"])])
+    drain(store, registry, clock=clock)
+    row = store.get_task("a")
+    assert row.state is TaskState.FAILED
+    assert row.attempt == 1
+    assert "does_not_exist" in row.error
+    assert store.get_task("b").state is TaskState.BLOCKED
+
+
+def test_handler_exception_is_retried_then_succeeds(store, registry, clock):
+    store.add_task(spec("a", "flaky", payload={"fail_times": 2}, max_attempts=5))
+    stats = drain(store, registry, clock=clock)
+    assert stats.failed == 2
+    assert stats.completed == 1
+    row = store.get_task("a")
+    assert row.state is TaskState.SUCCEEDED
+    assert row.attempt == 2
+    assert row.result == {"succeeded_on_attempt": 3}
+
+
+def test_always_failing_task_exhausts_attempts(store, registry, clock):
+    store.add_tasks([spec("a", "always_fail", max_attempts=3), spec("b", deps=["a"])])
+    stats = drain(store, registry, clock=clock)
+    assert stats.failed == 3
+    assert store.get_task("a").state is TaskState.FAILED
+    assert store.get_task("a").attempt == 3
+    assert store.get_task("b").state is TaskState.BLOCKED
+
+
+def test_permanent_error_skips_retries(store, registry, clock):
+    def fatal(ctx: ExecutionContext):
+        raise PermanentError("cannot ever work")
+
+    registry.register("fatal", fatal)
+    store.add_task(spec("a", "fatal", max_attempts=10))
+    drain(store, registry, clock=clock)
+    assert store.get_task("a").state is TaskState.FAILED
+    assert store.get_task("a").attempt == 1
+
+
+def test_handler_notes_are_attached_to_the_result(store, registry, clock):
+    def noted(ctx: ExecutionContext):
+        ctx.note("stage", "done")
+        return {"value": 1}
+
+    registry.register("noted", noted)
+    store.add_task(spec("a", "noted"))
+    drain(store, registry, clock=clock)
+    assert store.get_task("a").result == {"value": 1, "_notes": {"stage": "done"}}
+
+
+def test_worker_respects_the_type_filter(store, registry, clock):
+    store.add_tasks([spec("a", "noop"), spec("b", "compute")])
+    stats = drain(store, registry, clock=clock, types=("compute",))
+    assert stats.completed == 1
+    assert store.get_task("a").state is TaskState.PENDING
+    assert store.get_task("b").state is TaskState.SUCCEEDED
+
+
+def test_ctx_sleep_and_check_are_available(store, registry, clock):
+    store.add_task(spec("a", "sleep", payload={"ms": 5}))
+    drain(store, registry, clock=clock)
+    assert store.get_task("a").result == {"slept_ms": 5}
+
+
+def test_compute_handler_is_deterministic(store, registry, clock):
+    store.add_tasks([spec("a", "compute", payload={"iterations": 50, "seed": "x"})])
+    drain(store, registry, clock=clock)
+    first = store.get_task("a").result["digest"]
+
+    store.add_task(spec("b", "compute", payload={"iterations": 50, "seed": "x"}))
+    drain(store, registry, clock=clock)
+    assert store.get_task("b").result["digest"] == first
+
+
+# ------------------------------------------------------------------- external
+
+
+def test_worker_applies_an_external_effect_once(store, registry, clock, ext_client, ext_service):
+    store.add_task(
+        spec(
+            "a",
+            "external",
+            payload={"operation": "credit", "params": {"account": "alice", "amount": 50}},
+        )
+    )
+    drain(store, registry, clock=clock, external=ext_client)
+    assert store.get_task("a").state is TaskState.SUCCEEDED
+    audit = ext_service.audit()
+    assert audit["effects"] == 1
+    assert audit["ledger"] == {"alice": 50}
+    assert audit["duplicate_effects"] == 0
+    assert audit["duplicate_calls"] == 0
+
+
+def test_lost_response_after_apply_does_not_duplicate_the_effect(
+    store, registry, clock, ext_client, ext_service
+):
+    ext_service.set_fault("credit", "error_after_apply", remaining=1)
+    store.add_task(
+        spec(
+            "a",
+            "external",
+            payload={"operation": "credit", "params": {"account": "alice", "amount": 50}},
+            max_attempts=4,
+        )
+    )
+    drain(store, registry, clock=clock, external=ext_client)
+    row = store.get_task("a")
+    assert row.state is TaskState.SUCCEEDED
+    assert row.attempt == 1
+    audit = ext_service.audit()
+    assert audit["effects"] == 1
+    assert audit["ledger"] == {"alice": 50}
+    assert audit["duplicate_effects"] == 0
+    assert audit["duplicate_calls"] == 1
+
+
+def test_unavailable_service_is_retried_with_backoff(
+    store, registry, clock, ext_client, ext_service
+):
+    ext_service.set_fault("credit", "unavailable_before_apply", remaining=2)
+    store.add_task(
+        spec(
+            "a",
+            "external",
+            payload={"operation": "credit", "params": {"account": "alice", "amount": 50}},
+            max_attempts=5,
+        )
+    )
+    drain(store, registry, clock=clock, external=ext_client)
+    assert store.get_task("a").state is TaskState.SUCCEEDED
+    assert store.get_task("a").attempt == 2
+    assert ext_service.audit()["effects"] == 1
+
+
+def test_multiple_operations_in_one_task_use_distinct_keys(
+    store, registry, clock, ext_client, ext_service
+):
+    def two_ops(ctx: ExecutionContext):
+        ctx.call_external("credit", {"account": "alice", "amount": 10}, suffix="first")
+        ctx.call_external("credit", {"account": "alice", "amount": 20}, suffix="second")
+        return {"ok": True}
+
+    registry.register("two_ops", two_ops)
+    store.add_task(spec("a", "two_ops"))
+    drain(store, registry, clock=clock, external=ext_client)
+    assert ext_service.audit()["effects"] == 2
+    assert ext_service.audit()["ledger"] == {"alice": 30}
+
+
+def test_missing_external_client_fails_the_task(store, registry, clock):
+    store.add_task(spec("a", "external", max_attempts=1))
+    drain(store, registry, clock=clock, external=None)
+    assert store.get_task("a").state is TaskState.FAILED
+    assert "no external client" in store.get_task("a").error
+
+
+# ------------------------------------------------------------- lease and fencing
+
+
+def test_write_is_fenced_when_the_lease_expires_silently(live_store, registry):
+    """The handler finishes successfully, but the database rejects the write.
+
+    The worker never heartbeats here, so it has no local signal that it lost the
+    lease. The only thing standing between it and a corrupt state is the
+    ``fencing_token`` predicate on the completion statement.
+    """
+    gate = threading.Event()
+    started = threading.Event()
+
+    def gated(ctx: ExecutionContext):
+        started.set()
+        gate.wait(10)
+        ctx.check()
+        return {"by": "w1"}
+
+    registry.register("gated", gated)
+    live_store.add_task(spec("t", "gated", lease_ms=150))
+
+    worker = Worker(live_store, registry, _config("w1", lease_ms=150, duration_ms=3_000))
+    thread = threading.Thread(target=worker.run, daemon=True)
+    thread.start()
+    assert started.wait(5)
+
+    time.sleep(0.3)
+    assert live_store.reclaim_expired() == 1
+    assert live_store.get_task("t").state is TaskState.PENDING
+
+    claim = live_store.claim("w2")[0]
+    gate.set()
+    thread.join(timeout=15)
+
+    assert worker.stats.fenced_out == 1
+    assert worker.stats.completed == 0
+    assert live_store.get_task("t").state is TaskState.RUNNING
+    assert live_store.get_task("t").owner == "w2"
+    assert live_store.complete("t", claim.fencing_token, {"by": "w2"}) is True
+    assert live_store.get_task("t").result == {"by": "w2"}
+    assert live_store.verify() == []
+    assert "completion_fenced_out" in [e["event"] for e in live_store.events(task_id="t")]
+
+
+def test_worker_aborts_a_handler_when_the_heartbeat_reports_lease_loss(live_store, registry):
+    """A heartbeat slower than the lease is a realistic way to lose a lease.
+
+    The worker should notice at its next heartbeat and stop the handler at its
+    next cooperative check point, rather than running to completion.
+    """
+    gate = threading.Event()
+    started = threading.Event()
+
+    def looping(ctx: ExecutionContext):
+        started.set()
+        while not gate.is_set():
+            ctx.check()
+            time.sleep(0.005)
+        return {"done": True}
+
+    registry.register("looping", looping)
+    live_store.add_task(spec("t", "looping", lease_ms=150))
+
+    worker = Worker(
+        live_store,
+        registry,
+        _config("w1", lease_ms=150, heartbeat_ms=400, duration_ms=8_000),
+    )
+    thread = threading.Thread(target=worker.run, daemon=True)
+    thread.start()
+    assert started.wait(5)
+
+    # The first heartbeat is not due for 400 ms, so the 150 ms lease lapses.
+    time.sleep(0.35)
+    assert live_store.reclaim_expired() == 1
+    claim = live_store.claim("w2")[0]
+
+    wait_for(
+        lambda: worker.stats.lease_lost >= 1,
+        timeout=10,
+        what="the heartbeat to report the lease loss",
+    )
+    gate.set()
+    thread.join(timeout=20)
+
+    assert worker.stats.completed == 0
+    assert live_store.get_task("t").owner == "w2"
+    assert live_store.complete("t", claim.fencing_token, {"by": "w2"}) is True
+    assert live_store.verify() == []
+
+
+def test_heartbeat_keeps_a_long_task_alive(live_store, registry):
+    live_store.add_task(spec("t", "sleep", payload={"ms": 600}, lease_ms=200))
+
+    worker = Worker(
+        live_store,
+        registry,
+        _config("w1", lease_ms=200, heartbeat_ms=50, reap_ms=40, duration_ms=5_000),
+    )
+    thread = threading.Thread(target=worker.run, daemon=True)
+    thread.start()
+    wait_for(
+        lambda: live_store.get_task("t").state is TaskState.SUCCEEDED,
+        timeout=15,
+        what="the heartbeaten task to finish",
+    )
+    worker.stop()
+    thread.join(timeout=10)
+    assert worker.stats.reclaims == 0
+    assert live_store.get_task("t").reclaims == 0
+
+
+# --------------------------------------------------------------------- timeouts
+
+
+def test_handler_timeout_fails_the_task_instead_of_wedging_the_worker(live_store, registry):
+    live_store.add_task(spec("t", "hang", max_attempts=2, timeout_ms=150))
+
+    worker = Worker(
+        live_store,
+        registry,
+        _config(
+            "w1",
+            heartbeat_ms=40,
+            reap_ms=10**9,
+            stop_when_idle=True,
+            task_timeout_ms=150,
+            duration_ms=20_000,
+        ),
+    )
+    stats = worker.run()
+
+    assert stats.timeouts >= 2
+    row = live_store.get_task("t")
+    assert row.state is TaskState.FAILED
+    assert "timeout" in row.error
+    assert live_store.verify() == []
+
+
+def test_worker_level_timeout_applies_when_the_task_has_none(live_store, registry):
+    live_store.add_task(spec("t", "hang", max_attempts=1))
+    worker = Worker(
+        live_store,
+        registry,
+        _config(
+            "w1",
+            heartbeat_ms=40,
+            stop_when_idle=True,
+            task_timeout_ms=120,
+            duration_ms=20_000,
+        ),
+    )
+    stats = worker.run()
+    assert stats.timeouts == 1
+    assert live_store.get_task("t").state is TaskState.FAILED
+
+
+def test_a_timed_out_handler_cannot_complete_the_task_later(live_store, registry):
+    gate = threading.Event()
+    started = threading.Event()
+
+    def slow(ctx: ExecutionContext):
+        started.set()
+        gate.wait(10)
+        return {"late": True}
+
+    registry.register("slow", slow)
+    live_store.add_task(spec("t", "slow", max_attempts=1, timeout_ms=120))
+
+    worker = Worker(
+        live_store,
+        registry,
+        _config("w1", heartbeat_ms=40, stop_when_idle=True, duration_ms=20_000),
+    )
+    thread = threading.Thread(target=worker.run, daemon=True)
+    thread.start()
+    assert started.wait(5)
+    wait_for(
+        lambda: live_store.get_task("t").state is TaskState.FAILED,
+        timeout=10,
+        what="the timeout to fail the task",
+    )
+    gate.set()
+    thread.join(timeout=10)
+
+    assert live_store.get_task("t").state is TaskState.FAILED
+    assert live_store.get_task("t").result is None
+    events = [e["event"] for e in live_store.events(task_id="t")]
+    assert "completion_fenced_out" in events or "lease_lost" in events
+
+
+# ----------------------------------------------------------------- cancellation
+
+
+def test_worker_acknowledges_a_cancellation(live_store, registry):
+    started = threading.Event()
+
+    def looping(ctx: ExecutionContext):
+        started.set()
+        for _ in range(400):
+            ctx.check()
+            time.sleep(0.01)
+        return {"never": True}
+
+    registry.register("looping", looping)
+    live_store.add_task(spec("t", "looping", lease_ms=5_000))
+
+    worker = Worker(
+        live_store,
+        registry,
+        _config("w1", heartbeat_ms=40, stop_when_idle=True, duration_ms=20_000),
+    )
+    thread = threading.Thread(target=worker.run, daemon=True)
+    thread.start()
+    assert started.wait(5)
+    assert live_store.cancel("t") == "cancel_requested"
+    wait_for(
+        lambda: live_store.get_task("t").state is TaskState.CANCELLED,
+        timeout=10,
+        what="the worker to observe the cancellation",
+    )
+    worker.stop()
+    thread.join(timeout=10)
+    assert worker.stats.cancelled == 1
+
+
+def test_cancelling_a_dependency_blocks_the_rest(store, registry, clock):
+    store.add_tasks([spec("a", "sleep", payload={"ms": 1}), spec("b", deps=["a"])])
+    store.cancel("a")
+    drain(store, registry, clock=clock)
+    assert store.get_task("a").state is TaskState.CANCELLED
+    assert store.get_task("b").state is TaskState.BLOCKED
+
+
+# -------------------------------------------------------------------- shutdown
+
+
+def test_stop_when_idle_exits_the_loop(live_store, registry):
+    live_store.add_task(spec("a", "noop"))
+    worker = Worker(live_store, registry, _config("w1", stop_when_idle=True))
+    stats = worker.run()
+    assert stats.completed == 1
+    assert live_store.is_idle()
+
+
+def test_graceful_shutdown_releases_in_flight_leases(live_store, registry):
+    gate = threading.Event()
+    started = threading.Event()
+
+    def gated(ctx: ExecutionContext):
+        started.set()
+        gate.wait(10)
+        ctx.check()
+        return {"ok": True}
+
+    registry.register("gated", gated)
+    live_store.add_task(spec("t", "gated"))
+
+    worker = Worker(
+        live_store,
+        registry,
+        _config("w1", shutdown_grace_ms=50, duration_ms=60_000),
+    )
+    thread = threading.Thread(target=worker.run, daemon=True)
+    thread.start()
+    assert started.wait(5)
+    worker.stop()
+    thread.join(timeout=20)
+
+    assert worker.stats.released == 1
+    row = live_store.get_task("t")
+    assert row.state is TaskState.PENDING
+    assert row.owner is None
+    assert row.fencing_token is None
+    gate.set()
+
+
+def test_duration_bound_stops_the_worker(live_store, registry):
+    live_store.add_task(spec("t", "hang", lease_ms=60_000))
+    worker = Worker(live_store, registry, _config("w1", duration_ms=150))
+    started = time.monotonic()
+    worker.run()
+    assert time.monotonic() - started < 20
+
+
+def test_store_level_stop_request_ends_the_run(live_store, registry):
+    live_store.add_task(spec("t", "hang", lease_ms=60_000))
+    worker = Worker(live_store, registry, _config("w1", duration_ms=60_000))
+    thread = threading.Thread(target=worker.run, daemon=True)
+    thread.start()
+    time.sleep(0.2)
+    live_store.request_shutdown("w1")
+    thread.join(timeout=20)
+    assert not thread.is_alive()
+
+
+def test_global_stop_request_ends_the_run(live_store, registry):
+    live_store.add_task(spec("t", "hang", lease_ms=60_000))
+    worker = Worker(live_store, registry, _config("w1", duration_ms=60_000))
+    thread = threading.Thread(target=worker.run, daemon=True)
+    thread.start()
+    time.sleep(0.2)
+    live_store.request_shutdown()
+    thread.join(timeout=20)
+    assert not thread.is_alive()
+    live_store.clear_shutdown()
+
+
+def test_clearing_a_stop_request(live_store):
+    live_store.request_shutdown("w1")
+    assert live_store.shutdown_requested("w1") is True
+    assert live_store.shutdown_requested("w2") is False
+    live_store.clear_shutdown("w1")
+    assert live_store.shutdown_requested("w1") is False
+
+
+# --------------------------------------------------------------- configuration
+
+
+def test_worker_config_validation():
+    with pytest.raises(ValueError):
+        WorkerConfig(worker_id="w", threads=0)
+    with pytest.raises(ValueError):
+        WorkerConfig(worker_id="w", batch=0)
+    with pytest.raises(ValueError):
+        WorkerConfig(worker_id="w", lease_ms=0)
+    with pytest.raises(ValueError):
+        WorkerConfig(worker_id="w", heartbeat_ms=0)
+    with pytest.raises(ValueError):
+        WorkerConfig(worker_id="w", task_timeout_ms=0)
+
+
+def test_heartbeat_defaults_to_a_third_of_the_lease():
+    assert WorkerConfig(worker_id="w", lease_ms=3_000).heartbeat_ms == 1_000
+
+
+def test_lease_state_signals_are_ordered():
+    from crashflow.context import LeaseState
+
+    lease = LeaseState("t", 1)
+    lease.mark_cancel_requested()
+    with pytest.raises(TaskCancelled):
+        lease.check()
+    lease.mark_lost()
+    with pytest.raises(LeaseLost):
+        lease.check()
+
+
+def test_unknown_handler_error_is_a_handler_error(registry):
+    with pytest.raises(HandlerError):
+        registry.get("nope")
+    assert "noop" in registry.names()

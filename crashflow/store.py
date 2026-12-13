@@ -1,0 +1,1090 @@
+"""Transactional task store.
+
+This module is the only place that mutates the task tables. Every public method
+is a single SQLite transaction, re-entrant, and fenced by ``fencing_token``
+whenever a worker writes on behalf of a lease it holds.
+
+Concurrency model
+-----------------
+* A claim is ``BEGIN IMMEDIATE`` + select + conditional update. SQLite's write
+  lock serialises all 16 processes, so two workers can never obtain the same
+  task, and the conditional ``WHERE state='pending' AND pending_deps=0`` clause
+  is a second, independent guard.
+* Every worker-originated write carries ``WHERE fencing_token = :token``. When a
+  lease has been revoked and re-issued, the previous holder's writes match zero
+  rows, are reported as *fenced out*, and never corrupt the new owner's state.
+* ``pending_deps`` is a denormalised counter so that "is this task runnable?" is
+  an index lookup instead of a join. It is maintained inside the same
+  transaction as the dependency's state change and can be rebuilt at any time by
+  :meth:`TaskStore.verify`.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import sqlite3
+import time
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from crashflow.clock import Clock
+from crashflow.db import Database
+from crashflow.errors import CycleDetected, DuplicateTask, InvalidTask, TaskNotFound
+from crashflow.graph import find_cycle, reachable
+from crashflow.models import ClaimedTask, TaskRow, TaskSpec, TaskState
+from crashflow.retry import RetryPolicy
+
+_SQLITE_MAX_VARIABLES = 900
+
+
+def _chunks(items: Sequence[Any], size: int) -> Iterator[Sequence[Any]]:
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, separators=(",", ":"), sort_keys=True, default=str)
+
+
+@dataclass(slots=True)
+class HeartbeatResult:
+    """Outcome of one heartbeat round for a set of held leases."""
+
+    renewed: set[str] = field(default_factory=set)
+    lost: set[str] = field(default_factory=set)
+    cancelled: set[str] = field(default_factory=set)
+
+
+class TaskStore:
+    """All task persistence and state transitions."""
+
+    def __init__(
+        self,
+        db: Database,
+        *,
+        clock: Clock | None = None,
+        retry_policy: RetryPolicy | None = None,
+        aging_ms: int = 1_000,
+        default_lease_ms: int = 30_000,
+        log_events: bool = True,
+        rng: random.Random | None = None,
+    ) -> None:
+        self.db = db
+        self.clock = clock or Clock()
+        self.retry_policy = retry_policy or RetryPolicy()
+        self.aging_ms = max(1, int(aging_ms))
+        self.default_lease_ms = int(default_lease_ms)
+        self.log_events = log_events
+        self._rng = rng or random.Random()
+
+    # ------------------------------------------------------------------ events
+
+    def _event(
+        self,
+        conn: sqlite3.Connection,
+        now: int,
+        event: str,
+        task_id: str | None = None,
+        worker_id: str | None = None,
+        fencing_token: int | None = None,
+        attempt: int | None = None,
+        detail: Any = None,
+    ) -> None:
+        if not self.log_events:
+            return
+        conn.execute(
+            "INSERT INTO events(ts, task_id, worker_id, event, fencing_token, attempt, detail)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                now,
+                task_id,
+                worker_id,
+                event,
+                fencing_token,
+                attempt,
+                None if detail is None else _json(detail),
+            ),
+        )
+
+    # ------------------------------------------------------------------ writes
+
+    def add_task(self, spec: TaskSpec) -> bool:
+        """Insert one task. Returns ``False`` when an identical task already exists."""
+        return self.add_tasks([spec]) > 0
+
+    def add_tasks(self, specs: Sequence[TaskSpec]) -> int:
+        """Insert a batch atomically-per-chunk. Returns the number of new tasks.
+
+        Re-submitting an existing task id is a no-op when the specification is
+        identical (this is what makes duplicate client requests safe) and raises
+        :class:`DuplicateTask` when it differs.
+        """
+        specs = list(specs)
+        if not specs:
+            return 0
+        self._validate_batch(specs)
+        inserted = 0
+        for chunk in _chunks(specs, 400):
+            inserted += self._insert_chunk(chunk)
+        return inserted
+
+    def _validate_batch(self, specs: Sequence[TaskSpec]) -> None:
+        seen: set[str] = set()
+        keys: dict[str, str] = {}
+        for spec in specs:
+            if spec.id in seen:
+                raise DuplicateTask(f"task id {spec.id!r} appears twice in the batch")
+            seen.add(spec.id)
+            key = spec.resolved_idempotency_key
+            if key in keys:
+                raise DuplicateTask(
+                    f"idempotency key {key!r} is claimed by both {keys[key]!r} and {spec.id!r}"
+                )
+            keys[key] = spec.id
+            if spec.id in spec.deps:
+                raise CycleDetected([spec.id, spec.id])
+
+        dep_ids = {dep for spec in specs for dep in spec.deps}
+        unknown = dep_ids - seen
+        if unknown:
+            known = self._states_of(sorted(unknown))
+            missing = sorted(unknown - set(known))
+            if missing:
+                raise InvalidTask(f"unknown dependencies: {', '.join(missing[:10])}")
+
+        batch_edges = [(spec.id, dep) for spec in specs for dep in spec.deps]
+        cycle = find_cycle(seen, batch_edges)
+        if cycle is not None:
+            raise CycleDetected(cycle)
+
+        # A freshly inserted id cannot participate in a cycle with pre-existing
+        # edges, because nothing can already depend on an id that does not exist.
+        # The global check is therefore only needed when the batch touches ids
+        # that are already stored.
+        if self._states_of(sorted(seen)):
+            all_ids = {row["id"] for row in self.db.query("SELECT id FROM tasks")} | seen
+            all_edges = [
+                (row["task_id"], row["depends_on_id"]) for row in self.db.query(
+                    "SELECT task_id, depends_on_id FROM task_deps"
+                )
+            ]
+            cycle = find_cycle(all_ids, all_edges + batch_edges)
+            if cycle is not None:
+                raise CycleDetected(cycle)
+
+    def _states_of(self, ids: Sequence[str]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for chunk in _chunks(list(ids), _SQLITE_MAX_VARIABLES):
+            marks = ",".join("?" * len(chunk))
+            for row in self.db.query(
+                f"SELECT id, state FROM tasks WHERE id IN ({marks})", tuple(chunk)
+            ):
+                out[row["id"]] = row["state"]
+        return out
+
+    def _insert_chunk(self, chunk: Sequence[TaskSpec]) -> int:
+        now = self.clock.now_ms()
+        ids = [spec.id for spec in chunk]
+        dep_ids = sorted({dep for spec in chunk for dep in spec.deps})
+
+        def body(conn: sqlite3.Connection) -> int:
+            marks = ",".join("?" * len(ids))
+            existing = {
+                row["id"]: row
+                for row in conn.execute(
+                    f"SELECT id, type, payload, priority, max_attempts, max_reclaims,"
+                    f" lease_ms, timeout_ms, idempotency_key FROM tasks WHERE id IN ({marks})",
+                    tuple(ids),
+                )
+            }
+            dep_state: dict[str, str] = {}
+            for dep_chunk in _chunks(dep_ids, _SQLITE_MAX_VARIABLES):
+                dep_marks = ",".join("?" * len(dep_chunk))
+                for row in conn.execute(
+                    f"SELECT id, state FROM tasks WHERE id IN ({dep_marks})", tuple(dep_chunk)
+                ):
+                    dep_state[row["id"]] = row["state"]
+            # Dependencies that live in the same chunk are not inserted yet.
+            for spec in chunk:
+                dep_state.setdefault(spec.id, "pending")
+
+            inserted = 0
+            for spec in chunk:
+                row = existing.get(spec.id)
+                if row is not None:
+                    self._assert_equivalent(conn, spec, row)
+                    continue
+                key = spec.resolved_idempotency_key
+                clash = conn.execute(
+                    "SELECT id FROM tasks WHERE idempotency_key = ?", (key,)
+                ).fetchone()
+                if clash is not None:
+                    raise DuplicateTask(
+                        f"idempotency key {key!r} is already used by task {clash['id']!r}"
+                    )
+                pending_deps = sum(
+                    1 for dep in spec.deps if dep_state.get(dep, "pending") != "succeeded"
+                )
+                cur = conn.execute(
+                    "INSERT INTO tasks (id, type, payload, state, priority, pending_deps,"
+                    " max_attempts, max_reclaims, lease_ms, timeout_ms, next_run_at,"
+                    " idempotency_key, created_at, updated_at)"
+                    " VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    " ON CONFLICT(id) DO NOTHING",
+                    (
+                        spec.id,
+                        spec.type,
+                        _json(spec.payload),
+                        spec.priority,
+                        pending_deps,
+                        spec.max_attempts,
+                        spec.max_reclaims,
+                        spec.lease_ms,
+                        spec.timeout_ms,
+                        now + max(0, spec.delay_ms),
+                        key,
+                        now,
+                        now,
+                    ),
+                )
+                if cur.rowcount == 0:  # pragma: no cover - lost a race, treat as existing
+                    continue
+                inserted += 1
+                for dep in spec.deps:
+                    conn.execute(
+                        "INSERT INTO task_deps(task_id, depends_on_id) VALUES (?, ?)"
+                        " ON CONFLICT(task_id, depends_on_id) DO NOTHING",
+                        (spec.id, dep),
+                    )
+                self._event(
+                    conn,
+                    now,
+                    "created",
+                    spec.id,
+                    None,
+                    None,
+                    None,
+                    {
+                        "type": spec.type,
+                        "priority": spec.priority,
+                        "deps": list(spec.deps),
+                        "pending_deps": pending_deps,
+                    },
+                )
+            return inserted
+
+        return self.db.write(body)
+
+    def _assert_equivalent(self, conn: sqlite3.Connection, spec: TaskSpec, row: sqlite3.Row) -> None:
+        deps = tuple(
+            r["depends_on_id"]
+            for r in conn.execute(
+                "SELECT depends_on_id FROM task_deps WHERE task_id = ? ORDER BY depends_on_id",
+                (spec.id,),
+            )
+        )
+        same = (
+            row["type"] == spec.type
+            and json.loads(row["payload"]) == spec.payload
+            and row["priority"] == spec.priority
+            and row["max_attempts"] == spec.max_attempts
+            and row["max_reclaims"] == spec.max_reclaims
+            and row["lease_ms"] == spec.lease_ms
+            and row["timeout_ms"] == spec.timeout_ms
+            and row["idempotency_key"] == spec.resolved_idempotency_key
+            and deps == tuple(sorted(spec.deps))
+        )
+        if not same:
+            raise DuplicateTask(
+                f"task {spec.id!r} already exists with a different definition"
+            )
+
+    def add_dependency(self, task_id: str, depends_on_id: str) -> None:
+        """Add one edge between two existing tasks, rejecting cycles."""
+
+        def body(conn: sqlite3.Connection) -> None:
+            for tid in (task_id, depends_on_id):
+                if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (tid,)).fetchone() is None:
+                    raise TaskNotFound(tid)
+            if task_id == depends_on_id:
+                raise CycleDetected([task_id, task_id])
+            edges = [
+                (r["task_id"], r["depends_on_id"])
+                for r in conn.execute("SELECT task_id, depends_on_id FROM task_deps")
+            ]
+            if reachable(edges, task_id, depends_on_id):
+                raise CycleDetected([depends_on_id, task_id, depends_on_id])
+            conn.execute(
+                "INSERT INTO task_deps(task_id, depends_on_id) VALUES (?, ?)"
+                " ON CONFLICT(task_id, depends_on_id) DO NOTHING",
+                (task_id, depends_on_id),
+            )
+            self._recompute_pending_deps(conn, [task_id])
+            self._event(
+                conn,
+                self.clock.now_ms(),
+                "dependency_added",
+                task_id,
+                None,
+                None,
+                None,
+                {"depends_on": depends_on_id},
+            )
+
+        self.db.write(body)
+
+    # ------------------------------------------------------------------- claim
+
+    def claim(
+        self,
+        worker_id: str,
+        *,
+        limit: int = 1,
+        lease_ms: int | None = None,
+        types: Sequence[str] | None = None,
+        now: int | None = None,
+    ) -> list[ClaimedTask]:
+        """Atomically take up to ``limit`` runnable tasks and issue their leases.
+
+        The selection orders by *aged* priority so that a low-priority task
+        cannot starve behind a constant stream of high-priority arrivals.
+        """
+        if limit < 1:
+            return []
+        now = self.clock.now_ms() if now is None else now
+        default_lease = int(lease_ms or self.default_lease_ms)
+        type_clause = ""
+        params: dict[str, Any] = {"now": now, "aging": self.aging_ms, "limit": limit}
+        if types:
+            type_clause = " AND type IN (" + ",".join(f":t{i}" for i in range(len(types))) + ")"
+            for i, t in enumerate(types):
+                params[f"t{i}"] = t
+
+        def body(conn: sqlite3.Connection) -> list[ClaimedTask]:
+            rows = conn.execute(
+                "SELECT id, type, payload, attempt, runs, priority, lease_ms, timeout_ms,"
+                " idempotency_key FROM tasks"
+                " WHERE state = 'pending' AND pending_deps = 0"
+                "   AND next_run_at <= :now AND cancel_requested = 0"
+                + type_clause
+                + " ORDER BY (priority + CAST((:now - created_at) / :aging AS INTEGER)) DESC,"
+                "   created_at ASC, id ASC"
+                " LIMIT :limit",
+                params,
+            ).fetchall()
+            if not rows:
+                return []
+
+            conn.execute(
+                "UPDATE counters SET value = value + ? WHERE name = 'fencing'", (len(rows),)
+            )
+            highest = conn.execute(
+                "SELECT value FROM counters WHERE name = 'fencing'"
+            ).fetchone()[0]
+            first_token = highest - len(rows) + 1
+
+            claimed: list[ClaimedTask] = []
+            for offset, row in enumerate(rows):
+                token = first_token + offset
+                task_lease = int(row["lease_ms"] or default_lease)
+                expires = now + task_lease
+                cur = conn.execute(
+                    "UPDATE tasks SET state = 'running', owner = ?, fencing_token = ?,"
+                    " lease_expires_at = ?, granted_lease_ms = ?, runs = runs + 1,"
+                    " started_at = ?, updated_at = ?, next_run_at = 0"
+                    " WHERE id = ? AND state = 'pending' AND pending_deps = 0"
+                    "   AND cancel_requested = 0",
+                    (
+                        worker_id,
+                        token,
+                        expires,
+                        task_lease,
+                        now,
+                        now,
+                        row["id"],
+                    ),
+                )
+                if cur.rowcount != 1:  # pragma: no cover - defensive
+                    continue
+                claimed.append(
+                    ClaimedTask(
+                        id=row["id"],
+                        type=row["type"],
+                        payload=json.loads(row["payload"]) if row["payload"] else {},
+                        attempt=row["attempt"],
+                        runs=row["runs"] + 1,
+                        fencing_token=token,
+                        lease_ms=task_lease,
+                        lease_expires_at=expires,
+                        idempotency_key=row["idempotency_key"],
+                        priority=row["priority"],
+                        timeout_ms=row["timeout_ms"],
+                    )
+                )
+                self._event(
+                    conn,
+                    now,
+                    "claimed",
+                    row["id"],
+                    worker_id,
+                    token,
+                    row["attempt"],
+                    {"lease_ms": task_lease, "expires_at": expires},
+                )
+            return claimed
+
+        return self.db.write(body)
+
+    # --------------------------------------------------------------- heartbeat
+
+    def heartbeat(
+        self, worker_id: str, leases: Sequence[tuple[str, int]]
+    ) -> HeartbeatResult:
+        """Extend the leases we still own.
+
+        ``leases`` is a sequence of ``(task_id, fencing_token)``. A lease that no
+        longer matches is reported in :attr:`HeartbeatResult.lost`; a lease whose
+        task was flagged for cancellation is reported in
+        :attr:`HeartbeatResult.cancelled` and is deliberately *not* extended so
+        that a worker that ignores the flag still loses it on schedule.
+        """
+        result = HeartbeatResult()
+        if not leases:
+            return result
+        now = self.clock.now_ms()
+
+        def body(conn: sqlite3.Connection) -> HeartbeatResult:
+            for task_id, token in leases:
+                cur = conn.execute(
+                    "UPDATE tasks SET lease_expires_at = :now"
+                    " + COALESCE(granted_lease_ms, lease_ms, :default), updated_at = :now"
+                    " WHERE id = :id AND fencing_token = :token AND state = 'running'"
+                    "   AND owner = :owner AND cancel_requested = 0",
+                    {
+                        "now": now,
+                        "default": self.default_lease_ms,
+                        "id": task_id,
+                        "token": token,
+                        "owner": worker_id,
+                    },
+                )
+                if cur.rowcount == 1:
+                    result.renewed.add(task_id)
+                    continue
+                row = conn.execute(
+                    "SELECT state, fencing_token, cancel_requested FROM tasks WHERE id = ?",
+                    (task_id,),
+                ).fetchone()
+                if row is None:
+                    result.lost.add(task_id)
+                    self._event(conn, now, "lease_lost", task_id, worker_id, token, None, "missing")
+                elif row["state"] == "running" and row["fencing_token"] == token:
+                    if row["cancel_requested"]:
+                        result.cancelled.add(task_id)
+                        self._event(
+                            conn, now, "cancel_observed", task_id, worker_id, token, None, None
+                        )
+                    else:  # pragma: no cover - owner mismatch only
+                        result.lost.add(task_id)
+                        self._event(conn, now, "lease_lost", task_id, worker_id, token, None, "owner")
+                else:
+                    result.lost.add(task_id)
+                    self._event(conn, now, "lease_lost", task_id, worker_id, token, None, "fenced")
+            return result
+
+        return self.db.write(body)
+
+    # -------------------------------------------------------------- completion
+
+    def complete(
+        self,
+        task_id: str,
+        fencing_token: int,
+        result: Any = None,
+        *,
+        worker_id: str | None = None,
+    ) -> bool:
+        """Mark a task succeeded. Returns ``False`` when the write was fenced out."""
+        now = self.clock.now_ms()
+
+        def body(conn: sqlite3.Connection) -> bool:
+            cur = conn.execute(
+                "UPDATE tasks SET state = 'succeeded', result = ?, finished_at = ?,"
+                " updated_at = ?, owner = NULL, lease_expires_at = NULL,"
+                " fencing_token = NULL, error = NULL"
+                " WHERE id = ? AND state = 'running' AND fencing_token = ?",
+                (_json(result), now, now, task_id, fencing_token),
+            )
+            if cur.rowcount == 0:
+                self._event(
+                    conn,
+                    now,
+                    "completion_fenced_out",
+                    task_id,
+                    worker_id,
+                    fencing_token,
+                    None,
+                    None,
+                )
+                return False
+            self._event(conn, now, "succeeded", task_id, worker_id, fencing_token, None, None)
+            self._unblock_dependents(conn, now, task_id)
+            return True
+
+        return self.db.write(body)
+
+    def _unblock_dependents(self, conn: sqlite3.Connection, now: int, task_id: str) -> None:
+        conn.execute(
+            "UPDATE tasks SET pending_deps = pending_deps - 1, updated_at = ?"
+            " WHERE state = 'pending' AND pending_deps > 0"
+            "   AND id IN (SELECT task_id FROM task_deps WHERE depends_on_id = ?)",
+            (now, task_id),
+        )
+
+    def fail(
+        self,
+        task_id: str,
+        fencing_token: int,
+        error: str,
+        *,
+        permanent: bool = False,
+        worker_id: str | None = None,
+    ) -> bool:
+        """Record a handler failure, scheduling a retry or failing the task.
+
+        Returns ``False`` when the write was fenced out.
+        """
+        now = self.clock.now_ms()
+
+        def body(conn: sqlite3.Connection) -> bool:
+            row = conn.execute(
+                "SELECT state, fencing_token, attempt, max_attempts FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is None or row["state"] != "running" or row["fencing_token"] != fencing_token:
+                self._event(
+                    conn,
+                    now,
+                    "failure_fenced_out",
+                    task_id,
+                    worker_id,
+                    fencing_token,
+                    None,
+                    {"error": error},
+                )
+                return False
+            attempt = row["attempt"] + 1
+            if permanent or attempt >= row["max_attempts"]:
+                cur = conn.execute(
+                    "UPDATE tasks SET state = 'failed', attempt = ?, error = ?,"
+                    " finished_at = ?, updated_at = ?, owner = NULL,"
+                    " lease_expires_at = NULL, fencing_token = NULL"
+                    " WHERE id = ? AND state = 'running' AND fencing_token = ?",
+                    (attempt, error, now, now, task_id, fencing_token),
+                )
+                if cur.rowcount == 0:  # pragma: no cover - defensive
+                    return False
+                self._event(
+                    conn,
+                    now,
+                    "failed",
+                    task_id,
+                    worker_id,
+                    fencing_token,
+                    attempt,
+                    {"error": error, "permanent": permanent},
+                )
+                self._block_dependents(conn, now, task_id, f"dependency {task_id!r} failed")
+                return True
+
+            delay = self.retry_policy.delay_ms(attempt, self._rng)
+            cur = conn.execute(
+                "UPDATE tasks SET state = 'pending', attempt = ?, error = ?,"
+                " next_run_at = ?, updated_at = ?, owner = NULL,"
+                " lease_expires_at = NULL, fencing_token = NULL"
+                " WHERE id = ? AND state = 'running' AND fencing_token = ?",
+                (attempt, error, now + delay, now, task_id, fencing_token),
+            )
+            if cur.rowcount == 0:  # pragma: no cover - defensive
+                return False
+            self._event(
+                conn,
+                now,
+                "retry_scheduled",
+                task_id,
+                worker_id,
+                fencing_token,
+                attempt,
+                {"error": error, "delay_ms": delay},
+            )
+            return True
+
+        return self.db.write(body)
+
+    def cancel_running(
+        self, task_id: str, fencing_token: int, *, worker_id: str | None = None
+    ) -> bool:
+        """Worker-side acknowledgement of a cancellation request it observed."""
+        now = self.clock.now_ms()
+
+        def body(conn: sqlite3.Connection) -> bool:
+            cur = conn.execute(
+                "UPDATE tasks SET state = 'cancelled', error = 'cancelled',"
+                " finished_at = ?, updated_at = ?, owner = NULL,"
+                " lease_expires_at = NULL, fencing_token = NULL"
+                " WHERE id = ? AND state = 'running' AND fencing_token = ?",
+                (now, now, task_id, fencing_token),
+            )
+            if cur.rowcount == 0:
+                self._event(
+                    conn, now, "cancel_fenced_out", task_id, worker_id, fencing_token, None, None
+                )
+                return False
+            self._event(conn, now, "cancelled", task_id, worker_id, fencing_token, None, None)
+            self._block_dependents(conn, now, task_id, f"dependency {task_id!r} cancelled")
+            return True
+
+        return self.db.write(body)
+
+    def release(self, worker_id: str, leases: Sequence[tuple[str, int]]) -> int:
+        """Give leases back without consuming a retry attempt (graceful shutdown)."""
+        if not leases:
+            return 0
+        now = self.clock.now_ms()
+
+        def body(conn: sqlite3.Connection) -> int:
+            released = 0
+            for task_id, token in leases:
+                cur = conn.execute(
+                    "UPDATE tasks SET state = 'pending', owner = NULL, fencing_token = NULL,"
+                    " lease_expires_at = NULL, next_run_at = ?, updated_at = ?"
+                    " WHERE id = ? AND fencing_token = ? AND state = 'running' AND owner = ?",
+                    (now, now, task_id, token, worker_id),
+                )
+                if cur.rowcount == 1:
+                    released += 1
+                    self._event(
+                        conn, now, "released", task_id, worker_id, token, None, None
+                    )
+            return released
+
+        return self.db.write(body)
+
+    # ---------------------------------------------------------------- recovery
+
+    def reclaim_expired(self, *, limit: int = 256, now: int | None = None) -> int:
+        """Return tasks whose lease expired to the runnable pool.
+
+        This is the recovery path for hard process kills. It is deliberately
+        separate from the retry budget: an infrastructure crash must not consume
+        the task's own ``max_attempts``, otherwise a single chaos run would fail
+        perfectly healthy tasks. It is instead bounded by ``max_reclaims``.
+        """
+        now = self.clock.now_ms() if now is None else now
+        # Cheap read first: the write lock is a shared resource across every
+        # worker process, so a reaper that finds nothing must not take it.
+        if (
+            self.db.query_one(
+                "SELECT 1 FROM tasks WHERE state = 'running' AND lease_expires_at < ? LIMIT 1",
+                (now,),
+            )
+            is None
+        ):
+            return 0
+
+        def body(conn: sqlite3.Connection) -> int:
+            rows = conn.execute(
+                "SELECT id, fencing_token, reclaims, max_reclaims, cancel_requested, attempt"
+                " FROM tasks WHERE state = 'running' AND lease_expires_at < ?"
+                " ORDER BY lease_expires_at ASC LIMIT ?",
+                (now, limit),
+            ).fetchall()
+            reclaimed = 0
+            for row in rows:
+                task_id = row["id"]
+                token = row["fencing_token"]
+                if row["cancel_requested"]:
+                    cur = conn.execute(
+                        "UPDATE tasks SET state = 'cancelled', error = 'cancelled',"
+                        " finished_at = ?, updated_at = ?, owner = NULL,"
+                        " lease_expires_at = NULL, fencing_token = NULL"
+                        " WHERE id = ? AND state = 'running' AND fencing_token = ?",
+                        (now, now, task_id, token),
+                    )
+                    if cur.rowcount == 1:
+                        reclaimed += 1
+                        self._event(
+                            conn, now, "cancelled", task_id, None, token, None, "on reclaim"
+                        )
+                        self._block_dependents(
+                            conn, now, task_id, f"dependency {task_id!r} cancelled"
+                        )
+                    continue
+                if row["reclaims"] + 1 > row["max_reclaims"]:
+                    cur = conn.execute(
+                        "UPDATE tasks SET state = 'failed', reclaims = reclaims + 1,"
+                        " error = 'lease expired too many times', finished_at = ?,"
+                        " updated_at = ?, owner = NULL, lease_expires_at = NULL,"
+                        " fencing_token = NULL"
+                        " WHERE id = ? AND state = 'running' AND fencing_token = ?",
+                        (now, now, task_id, token),
+                    )
+                    if cur.rowcount == 1:
+                        reclaimed += 1
+                        self._event(
+                            conn,
+                            now,
+                            "failed",
+                            task_id,
+                            None,
+                            token,
+                            row["attempt"],
+                            {"error": "lease expired too many times"},
+                        )
+                        self._block_dependents(
+                            conn, now, task_id, f"dependency {task_id!r} failed"
+                        )
+                    continue
+                cur = conn.execute(
+                    "UPDATE tasks SET state = 'pending', reclaims = reclaims + 1,"
+                    " owner = NULL, fencing_token = NULL, lease_expires_at = NULL,"
+                    " next_run_at = ?, updated_at = ?"
+                    " WHERE id = ? AND state = 'running' AND fencing_token = ?",
+                    (now, now, task_id, token),
+                )
+                if cur.rowcount == 1:
+                    reclaimed += 1
+                    self._event(
+                        conn,
+                        now,
+                        "lease_expired_reclaimed",
+                        task_id,
+                        None,
+                        token,
+                        row["attempt"],
+                        {"reclaims": row["reclaims"] + 1},
+                    )
+            return reclaimed
+
+        return self.db.write(body)
+
+    # ------------------------------------------------------- user-level actions
+
+    def cancel(self, task_id: str, *, cascade: bool = False, reason: str = "cancelled") -> str:
+        """Cancel a task (and optionally everything downstream of it).
+
+        A running task is flagged; its worker observes the flag on the next
+        heartbeat and stops. A pending, blocked or failed task transitions
+        immediately. A succeeded task cannot itself be cancelled, but with
+        ``cascade`` its unfinished downstream cone still can be. Dependents that
+        already succeeded are never touched.
+
+        Returns the resulting state of ``task_id`` itself:
+        ``cancelled``, ``cancel_requested``, ``succeeded`` or the unchanged
+        state when there was nothing to do.
+        """
+        now = self.clock.now_ms()
+
+        def body(conn: sqlite3.Connection) -> str:
+            row = conn.execute("SELECT state FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is None:
+                raise TaskNotFound(task_id)
+            state = row["state"]
+
+            targets: list[str] = []
+            if state != "succeeded":
+                targets.append(task_id)
+            if cascade:
+                targets.extend(sorted(self._transitive_dependents(conn, task_id)))
+            if not targets:
+                return state
+
+            final_state = state
+            for tid in targets:
+                cur = conn.execute(
+                    "UPDATE tasks SET state = 'cancelled', error = ?, finished_at = ?,"
+                    " updated_at = ?, owner = NULL, lease_expires_at = NULL,"
+                    " fencing_token = NULL"
+                    " WHERE id = ? AND state IN ('pending', 'blocked', 'failed')",
+                    (reason, now, now, tid),
+                )
+                if cur.rowcount == 1:
+                    self._event(conn, now, "cancelled", tid, None, None, None, reason)
+                    self._block_dependents(conn, now, tid, f"dependency {tid!r} cancelled")
+                    if tid == task_id:
+                        final_state = "cancelled"
+                    continue
+                flagged = conn.execute(
+                    "UPDATE tasks SET cancel_requested = 1, updated_at = ?"
+                    " WHERE id = ? AND state = 'running'",
+                    (now, tid),
+                )
+                if flagged.rowcount == 1:
+                    self._event(conn, now, "cancel_requested", tid, None, None, None, reason)
+                    if tid == task_id:
+                        final_state = "cancel_requested"
+            return final_state
+
+        return self.db.write(body)
+
+    def requeue(self, task_id: str, *, reason: str = "requeued") -> int:
+        """Reset a task and everything downstream back to pending.
+
+        Dependents are always reset as well: a task that already consumed a
+        result must be re-run when that result is withdrawn. External effects are
+        protected by the stable idempotency key, so re-running a succeeded task
+        does not apply its effect twice.
+        """
+        now = self.clock.now_ms()
+
+        def body(conn: sqlite3.Connection) -> int:
+            if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() is None:
+                raise TaskNotFound(task_id)
+            targets = [task_id] + sorted(self._transitive_dependents(conn, task_id))
+            reset = 0
+            for tid in targets:
+                cur = conn.execute(
+                    "UPDATE tasks SET state = 'pending', attempt = 0, reclaims = 0,"
+                    " owner = NULL, fencing_token = NULL, lease_expires_at = NULL,"
+                    " cancel_requested = 0, next_run_at = ?, updated_at = ?,"
+                    " finished_at = NULL, result = NULL, error = NULL"
+                    " WHERE id = ?",
+                    (now, now, tid),
+                )
+                if cur.rowcount == 1:
+                    reset += 1
+                    self._event(conn, now, "requeued", tid, None, None, None, reason)
+            self._recompute_pending_deps(conn, targets)
+            return reset
+
+        return self.db.write(body)
+
+    def _transitive_dependents(self, conn: sqlite3.Connection, root: str) -> set[str]:
+        rows = conn.execute(
+            "WITH RECURSIVE d(id) AS ("
+            "  SELECT task_id FROM task_deps WHERE depends_on_id = :root"
+            "  UNION"
+            "  SELECT td.task_id FROM task_deps td JOIN d ON td.depends_on_id = d.id"
+            ") SELECT id FROM d",
+            {"root": root},
+        ).fetchall()
+        return {r["id"] for r in rows} - {root}
+
+    def _recompute_pending_deps(self, conn: sqlite3.Connection, ids: Iterable[str]) -> None:
+        for chunk in _chunks(list(ids), _SQLITE_MAX_VARIABLES):
+            marks = ",".join("?" * len(chunk))
+            conn.execute(
+                f"UPDATE tasks SET pending_deps = ("
+                f"  SELECT COUNT(*) FROM task_deps d"
+                f"  JOIN tasks p ON p.id = d.depends_on_id"
+                f"  WHERE d.task_id = tasks.id AND p.state <> 'succeeded')"
+                f" WHERE id IN ({marks})",
+                tuple(chunk),
+            )
+
+    def _block_dependents(self, conn: sqlite3.Connection, now: int, task_id: str, reason: str) -> None:
+        rows = conn.execute(
+            "WITH RECURSIVE d(id) AS ("
+            "  SELECT task_id FROM task_deps WHERE depends_on_id = :root"
+            "  UNION"
+            "  SELECT td.task_id FROM task_deps td JOIN d ON td.depends_on_id = d.id"
+            ") UPDATE tasks SET state = 'blocked', error = :reason, finished_at = :now,"
+            "  updated_at = :now"
+            "  WHERE state = 'pending' AND id IN (SELECT id FROM d) RETURNING id",
+            {"root": task_id, "reason": reason, "now": now},
+        ).fetchall()
+        for row in rows:
+            self._event(conn, now, "blocked", row["id"], None, None, None, reason)
+
+    # ------------------------------------------------------------------ control
+
+    def request_shutdown(self, worker_id: str | None = None, now: int | None = None) -> None:
+        ts = self.clock.now_ms() if now is None else now
+        if worker_id is None:
+            self.db.execute(
+                "UPDATE control SET value = ? WHERE key = 'shutdown_requested_at'", (ts,)
+            )
+        else:
+            self.db.execute(
+                "INSERT INTO stop_requests(worker_id, ts) VALUES (?, ?)"
+                " ON CONFLICT(worker_id) DO UPDATE SET ts = excluded.ts",
+                (worker_id, ts),
+            )
+
+    def clear_shutdown(self, worker_id: str | None = None) -> None:
+        if worker_id is None:
+            self.db.execute("UPDATE control SET value = 0 WHERE key = 'shutdown_requested_at'")
+        else:
+            self.db.execute("DELETE FROM stop_requests WHERE worker_id = ?", (worker_id,))
+
+    def shutdown_requested(self, worker_id: str) -> bool:
+        row = self.db.query_one(
+            "SELECT value FROM control WHERE key = 'shutdown_requested_at'"
+        )
+        if row is not None and int(row["value"]) > 0:
+            return True
+        return (
+            self.db.query_one(
+                "SELECT 1 FROM stop_requests WHERE worker_id = ?", (worker_id,)
+            )
+            is not None
+        )
+
+    # -------------------------------------------------------------------- reads
+
+    def get_task(self, task_id: str) -> TaskRow:
+        row = self.db.query_one("SELECT * FROM tasks WHERE id = ?", (task_id,))
+        if row is None:
+            raise TaskNotFound(task_id)
+        deps = tuple(
+            r["depends_on_id"]
+            for r in self.db.query(
+                "SELECT depends_on_id FROM task_deps WHERE task_id = ? ORDER BY depends_on_id",
+                (task_id,),
+            )
+        )
+        return TaskRow.from_row(row, deps)
+
+    def list_tasks(
+        self, *, state: str | None = None, limit: int = 200, offset: int = 0
+    ) -> list[TaskRow]:
+        if state is None:
+            rows = self.db.query(
+                "SELECT * FROM tasks ORDER BY created_at, id LIMIT ? OFFSET ?", (limit, offset)
+            )
+        else:
+            rows = self.db.query(
+                "SELECT * FROM tasks WHERE state = ? ORDER BY created_at, id LIMIT ? OFFSET ?",
+                (state, limit, offset),
+            )
+        return [TaskRow.from_row(r) for r in rows]
+
+    def counts(self) -> dict[str, int]:
+        out = {str(s): 0 for s in TaskState}
+        for row in self.db.query("SELECT state, COUNT(*) AS n FROM tasks GROUP BY state"):
+            out[row["state"]] = row["n"]
+        out["total"] = sum(out[str(s)] for s in TaskState)
+        return out
+
+    def running(self) -> list[TaskRow]:
+        rows = self.db.query("SELECT * FROM tasks WHERE state = 'running' ORDER BY id")
+        return [TaskRow.from_row(r) for r in rows]
+
+    def events(
+        self,
+        *,
+        task_id: str | None = None,
+        since_seq: int = 0,
+        limit: int = 200,
+    ) -> list[dict]:
+        if task_id is None:
+            rows = self.db.query(
+                "SELECT * FROM events WHERE seq > ? ORDER BY seq LIMIT ?", (since_seq, limit)
+            )
+        else:
+            rows = self.db.query(
+                "SELECT * FROM events WHERE task_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+                (task_id, since_seq, limit),
+            )
+        return [
+            {
+                "seq": r["seq"],
+                "ts": r["ts"],
+                "task_id": r["task_id"],
+                "worker_id": r["worker_id"],
+                "event": r["event"],
+                "fencing_token": r["fencing_token"],
+                "attempt": r["attempt"],
+                "detail": json.loads(r["detail"]) if r["detail"] else None,
+            }
+            for r in rows
+        ]
+
+    def is_idle(self) -> bool:
+        row = self.db.query_one(
+            "SELECT COUNT(*) AS n FROM tasks WHERE state IN ('pending', 'running')"
+        )
+        return row["n"] == 0
+
+    def wait_idle(self, timeout_ms: int = 60_000, poll_ms: int = 50) -> bool:
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        while time.monotonic() < deadline:
+            if self.is_idle():
+                return True
+            time.sleep(poll_ms / 1000.0)
+        return self.is_idle()
+
+    # -------------------------------------------------------------- invariants
+
+    def verify(self) -> list[dict]:
+        """Return a list of invariant violations; empty means the store is sane."""
+        problems: list[dict] = []
+
+        def add(kind: str, **detail: Any) -> None:
+            problems.append({"kind": kind, **detail})
+
+        for row in self.db.query(
+            "SELECT d.task_id, d.depends_on_id FROM task_deps d"
+            " LEFT JOIN tasks t ON t.id = d.task_id"
+            " LEFT JOIN tasks p ON p.id = d.depends_on_id"
+            " WHERE t.id IS NULL OR p.id IS NULL"
+        ):
+            add(
+                "dangling_dependency",
+                task_id=row["task_id"],
+                depends_on=row["depends_on_id"],
+            )
+
+        for row in self.db.query(
+            "SELECT t.id, t.pending_deps,"
+            " (SELECT COUNT(*) FROM task_deps d JOIN tasks p ON p.id = d.depends_on_id"
+            "  WHERE d.task_id = t.id AND p.state <> 'succeeded') AS actual"
+            " FROM tasks t WHERE t.state = 'pending'"
+            " AND t.pending_deps <> (SELECT COUNT(*) FROM task_deps d"
+            "  JOIN tasks p ON p.id = d.depends_on_id"
+            "  WHERE d.task_id = t.id AND p.state <> 'succeeded')"
+        ):
+            add(
+                "pending_deps_drift",
+                task_id=row["id"],
+                stored=row["pending_deps"],
+                actual=row["actual"],
+            )
+
+        for row in self.db.query(
+            "SELECT t.id, t.state, d.depends_on_id FROM tasks t"
+            " JOIN task_deps d ON d.task_id = t.id"
+            " JOIN tasks p ON p.id = d.depends_on_id"
+            " WHERE t.state IN ('running', 'succeeded') AND p.state <> 'succeeded'"
+        ):
+            add(
+                "ran_with_unmet_dependency",
+                task_id=row["id"],
+                state=row["state"],
+                depends_on=row["depends_on_id"],
+            )
+
+        for row in self.db.query(
+            "SELECT id FROM tasks WHERE state = 'running'"
+            " AND (owner IS NULL OR fencing_token IS NULL OR lease_expires_at IS NULL)"
+        ):
+            add("running_without_lease", task_id=row["id"])
+
+        for row in self.db.query(
+            "SELECT id, fencing_token, owner, lease_expires_at FROM tasks"
+            " WHERE state <> 'running' AND fencing_token IS NOT NULL"
+        ):
+            add("stale_fencing_token", task_id=row["id"], token=row["fencing_token"])
+
+        ids = [r["id"] for r in self.db.query("SELECT id FROM tasks")]
+        edges = [
+            (r["task_id"], r["depends_on_id"])
+            for r in self.db.query("SELECT task_id, depends_on_id FROM task_deps")
+        ]
+        cycle = find_cycle(ids, edges)
+        if cycle is not None:
+            add("cycle", cycle=cycle)
+
+        return problems

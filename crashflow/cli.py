@@ -1,0 +1,462 @@
+"""Command line interface: submit, run, stop, inspect and audit a CrashFlow database."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import socket
+import sys
+import uuid
+from collections.abc import Sequence
+from pathlib import Path
+
+from crashflow import __version__
+from crashflow.db import Database
+from crashflow.external import ExternalService, open_client
+from crashflow.handlers import default_registry
+from crashflow.models import TaskSpec
+from crashflow.retry import RetryPolicy
+from crashflow.store import TaskStore
+from crashflow.worker import Worker, WorkerConfig
+
+DEFAULT_DB = "crashflow.db"
+
+
+# --------------------------------------------------------------------- plumbing
+
+
+def _add_common(parser: argparse.ArgumentParser) -> None:
+    """Add the shared options.
+
+    Every shared option uses ``SUPPRESS`` so that it may be given either before
+    or after the subcommand: a subparser default would otherwise clobber a value
+    parsed at the top level. Real defaults are applied in :func:`main`.
+    """
+    parser.add_argument("--db", default=argparse.SUPPRESS, help="path to the CrashFlow database")
+    parser.add_argument(
+        "--busy-timeout-ms",
+        type=int,
+        default=argparse.SUPPRESS,
+        help="SQLite busy timeout",
+    )
+    parser.add_argument(
+        "--durability",
+        choices=("full", "normal", "off"),
+        default=argparse.SUPPRESS,
+        help="PRAGMA synchronous; 'full' survives OS crashes, 'normal' only process crashes",
+    )
+    parser.add_argument(
+        "--aging-ms", type=int, default=argparse.SUPPRESS, help="priority aging interval"
+    )
+    parser.add_argument(
+        "--no-events", action="store_true", default=argparse.SUPPRESS, help="disable the event log"
+    )
+
+
+_COMMON_DEFAULTS: dict[str, object] = {
+    "db": DEFAULT_DB,
+    "busy_timeout_ms": 30_000,
+    "durability": "normal",
+    "aging_ms": 1_000,
+    "no_events": False,
+}
+
+
+def _open_store(args: argparse.Namespace, *, create: bool = True) -> tuple[Database, TaskStore]:
+    db = Database(
+        args.db,
+        busy_timeout_ms=args.busy_timeout_ms,
+        durability=args.durability,
+    )
+    if create or Path(args.db).exists():
+        db.initialize()
+    store = TaskStore(
+        db,
+        aging_ms=args.aging_ms,
+        default_lease_ms=getattr(args, "lease_ms", 30_000) or 30_000,
+        log_events=not args.no_events,
+        retry_policy=RetryPolicy(
+            base_ms=getattr(args, "retry_base_ms", 200),
+            max_ms=getattr(args, "retry_max_ms", 60_000),
+        ),
+    )
+    return db, store
+
+
+def _default_worker_id() -> str:
+    return f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
+def _print(payload: object, *, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+    else:
+        print(payload)
+
+
+# ---------------------------------------------------------------------- commands
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    db, _ = _open_store(args)
+    db.close()
+    print(f"initialised {args.db}")
+    return 0
+
+
+def cmd_add(args: argparse.Namespace) -> int:
+    db, store = _open_store(args)
+    try:
+        payload = json.loads(args.payload) if args.payload else {}
+        deps = tuple(d for d in (args.deps or "").split(",") if d)
+        spec = TaskSpec(
+            id=args.id,
+            type=args.type,
+            payload=payload,
+            deps=deps,
+            priority=args.priority,
+            max_attempts=args.max_attempts,
+            max_reclaims=args.max_reclaims,
+            lease_ms=args.lease_ms,
+            timeout_ms=args.timeout_ms,
+            idempotency_key=args.idempotency_key,
+            delay_ms=args.delay_ms,
+        )
+        created = store.add_task(spec)
+        print(json.dumps({"id": spec.id, "created": created}))
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_submit(args: argparse.Namespace) -> int:
+    db, store = _open_store(args)
+    try:
+        raw = (
+            sys.stdin.read()
+            if args.file == "-"
+            else Path(args.file).read_text(encoding="utf-8")
+        )
+        specs = [
+            TaskSpec.from_json(line)
+            for line in raw.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        inserted = store.add_tasks(specs)
+        print(json.dumps({"submitted": len(specs), "inserted": inserted}))
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    db, store = _open_store(args)
+    external = None
+    if not args.no_external:
+        target = args.external or f"{args.db}.external"
+        external = open_client(target, durability=args.external_durability)
+    registry = default_registry()
+    config = WorkerConfig(
+        worker_id=args.worker_id or _default_worker_id(),
+        threads=args.threads,
+        batch=args.batch,
+        lease_ms=args.lease_ms,
+        heartbeat_ms=args.heartbeat_ms,
+        reap_ms=args.reap_ms,
+        poll_ms=args.poll_ms,
+        task_timeout_ms=args.task_timeout_ms,
+        types=tuple(args.types.split(",")) if args.types else None,
+        stop_when_idle=args.once,
+        duration_ms=args.duration_ms,
+        shutdown_grace_ms=args.shutdown_grace_ms,
+    )
+    worker = Worker(store, registry, config, external=external)
+    try:
+        stats = worker.run()
+    finally:
+        db.close()
+    report = {"worker_id": config.worker_id, **stats.as_dict()}
+    if args.stats_file:
+        Path(args.stats_file).write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(json.dumps(report))
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    db, store = _open_store(args)
+    try:
+        if args.clear:
+            store.clear_shutdown(args.worker_id)
+            print("cleared stop request")
+        else:
+            store.request_shutdown(args.worker_id)
+            print("stop requested")
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    db, store = _open_store(args)
+    try:
+        if args.task:
+            task = store.get_task(args.task)
+            _print(task.to_dict(), as_json=True)
+            return 0
+        counts = store.counts()
+        running = [
+            {
+                "id": t.id,
+                "owner": t.owner,
+                "fencing_token": t.fencing_token,
+                "lease_expires_at": t.lease_expires_at,
+                "attempt": t.attempt,
+            }
+            for t in store.running()
+        ]
+        if args.json:
+            _print({"counts": counts, "running": running}, as_json=True)
+            return 0
+        print("state       count")
+        for state in ("pending", "running", "succeeded", "failed", "cancelled", "blocked"):
+            print(f"{state:<11} {counts.get(state, 0):>6}")
+        print(f"{'total':<11} {counts.get('total', 0):>6}")
+        if running:
+            print(f"\nrunning ({len(running)}):")
+            for row in running[: args.limit]:
+                print(
+                    f"  {row['id']:<24} owner={row['owner']} token={row['fencing_token']}"
+                    f" expires={row['lease_expires_at']}"
+                )
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_events(args: argparse.Namespace) -> int:
+    db, store = _open_store(args)
+    try:
+        events = store.events(task_id=args.task, since_seq=args.since, limit=args.limit)
+        _print(events, as_json=True)
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    db, store = _open_store(args)
+    try:
+        outcome = store.cancel(args.id, cascade=args.cascade, reason=args.reason)
+        print(json.dumps({"id": args.id, "outcome": outcome}))
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_requeue(args: argparse.Namespace) -> int:
+    db, store = _open_store(args)
+    try:
+        count = store.requeue(args.id, reason=args.reason)
+        print(json.dumps({"id": args.id, "reset": count}))
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    db, store = _open_store(args)
+    try:
+        problems = store.verify()
+        report: dict[str, object] = {"task_store_problems": problems}
+        if args.external:
+            service = ExternalService(args.external)
+            try:
+                audit = service.audit()
+            finally:
+                service.close()
+            report["external_audit"] = audit
+            if audit["duplicate_effects"] or audit["ledger_drift"] or audit["missing_effects"]:
+                problems = problems + [{"kind": "external_audit_failed"}]
+        report["ok"] = not problems
+        _print(report, as_json=True)
+        return 0 if not problems else 1
+    finally:
+        db.close()
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    db, store = _open_store(args)
+    try:
+        idle = store.wait_idle(timeout_ms=args.timeout_ms, poll_ms=args.poll_ms)
+        print(json.dumps({"idle": idle, "counts": store.counts()}))
+        return 0 if idle else 1
+    finally:
+        db.close()
+
+
+def cmd_simulator(args: argparse.Namespace) -> int:
+    if args.simulator_command == "serve":
+        from crashflow.extserver import ExternalHTTPServer
+
+        service = ExternalService(args.external_db, durability=args.external_durability)
+        server = ExternalHTTPServer(service, host=args.host, port=args.port)
+        print(f"serving {args.external_db} on {server.url}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:  # pragma: no cover - interactive
+            pass
+        finally:
+            server.stop()
+        return 0
+    if args.simulator_command == "audit":
+        service = ExternalService(args.external_db, durability=args.external_durability)
+        try:
+            _print(service.audit(), as_json=True)
+        finally:
+            service.close()
+        return 0
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+# ----------------------------------------------------------------------- parser
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="crashflow", description=__doc__)
+    parser.add_argument("--version", action="version", version=f"crashflow {__version__}")
+    parser.add_argument(
+        "--log-level",
+        default="WARNING",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+        help="logging verbosity for the run command",
+    )
+    _add_common(parser)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("init", help="create the database and schema")
+    _add_common(p)
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("add", help="enqueue a single task")
+    _add_common(p)
+    p.add_argument("--id", required=True)
+    p.add_argument("--type", required=True)
+    p.add_argument("--payload", default="{}", help="JSON object")
+    p.add_argument("--deps", default="", help="comma separated task ids")
+    p.add_argument("--priority", type=int, default=0)
+    p.add_argument("--max-attempts", type=int, default=3)
+    p.add_argument("--max-reclaims", type=int, default=100)
+    p.add_argument("--lease-ms", type=int, default=None)
+    p.add_argument("--timeout-ms", type=int, default=None)
+    p.add_argument("--delay-ms", type=int, default=0)
+    p.add_argument("--idempotency-key", default=None)
+    p.set_defaults(func=cmd_add)
+
+    p = sub.add_parser("submit", help="enqueue tasks from a JSONL file ('-' for stdin)")
+    _add_common(p)
+    p.add_argument("--file", required=True)
+    p.set_defaults(func=cmd_submit)
+
+    p = sub.add_parser("run", help="run a worker until stopped")
+    _add_common(p)
+    p.add_argument("--worker-id", default=None)
+    p.add_argument("--threads", type=int, default=1)
+    p.add_argument("--batch", type=int, default=4)
+    p.add_argument("--lease-ms", type=int, default=30_000)
+    p.add_argument("--heartbeat-ms", type=int, default=None)
+    p.add_argument("--reap-ms", type=int, default=1_000)
+    p.add_argument("--poll-ms", type=int, default=20)
+    p.add_argument("--task-timeout-ms", type=int, default=None)
+    p.add_argument("--types", default=None, help="comma separated task types to accept")
+    p.add_argument("--once", action="store_true", help="exit when nothing is left to do")
+    p.add_argument("--duration-ms", type=int, default=None)
+    p.add_argument("--shutdown-grace-ms", type=int, default=5_000)
+    p.add_argument("--external", default=None, help="external service path or http(s) URL")
+    p.add_argument("--no-external", action="store_true")
+    p.add_argument("--external-durability", choices=("full", "normal", "off"), default="full")
+    p.add_argument("--retry-base-ms", type=int, default=200)
+    p.add_argument("--retry-max-ms", type=int, default=60_000)
+    p.add_argument("--stats-file", default=None)
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("stop", help="ask workers to stop gracefully")
+    _add_common(p)
+    p.add_argument("--worker-id", default=None)
+    p.add_argument("--clear", action="store_true", help="clear a previous stop request")
+    p.set_defaults(func=cmd_stop)
+
+    p = sub.add_parser("status", help="show task counts and running leases")
+    _add_common(p)
+    p.add_argument("--task", default=None)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--limit", type=int, default=20)
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("events", help="dump the event log")
+    _add_common(p)
+    p.add_argument("--task", default=None)
+    p.add_argument("--since", type=int, default=0)
+    p.add_argument("--limit", type=int, default=200)
+    p.set_defaults(func=cmd_events)
+
+    p = sub.add_parser("cancel", help="cancel a task")
+    _add_common(p)
+    p.add_argument("id")
+    p.add_argument("--cascade", action="store_true", help="also cancel everything downstream")
+    p.add_argument("--reason", default="cancelled by operator")
+    p.set_defaults(func=cmd_cancel)
+
+    p = sub.add_parser("requeue", help="reset a task and its dependents to pending")
+    _add_common(p)
+    p.add_argument("id")
+    p.add_argument("--reason", default="requeued by operator")
+    p.set_defaults(func=cmd_requeue)
+
+    p = sub.add_parser("verify", help="check store invariants and the external ledger")
+    _add_common(p)
+    p.add_argument("--external", default=None)
+    p.set_defaults(func=cmd_verify)
+
+    p = sub.add_parser("wait", help="block until no task is pending or running")
+    _add_common(p)
+    p.add_argument("--timeout-ms", type=int, default=60_000)
+    p.add_argument("--poll-ms", type=int, default=50)
+    p.set_defaults(func=cmd_wait)
+
+    p = sub.add_parser("simulator", help="external service simulator")
+    p.add_argument("--external-db", default="external.db")
+    p.add_argument("--external-durability", choices=("full", "normal", "off"), default="full")
+    sim = p.add_subparsers(dest="simulator_command", required=True)
+    serve = sim.add_parser("serve", help="run the simulator over HTTP")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8099)
+    sim.add_parser("audit", help="print the simulator audit")
+    p.set_defaults(func=cmd_simulator)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    for key, value in _COMMON_DEFAULTS.items():
+        if not hasattr(args, key):
+            setattr(args, key, value)
+    logging.basicConfig(
+        level=getattr(logging, args.log_level, logging.WARNING),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:  # pragma: no cover - interactive
+        print("interrupted", file=sys.stderr)
+        return 130
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
