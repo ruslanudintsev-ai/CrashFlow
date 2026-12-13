@@ -13,7 +13,7 @@ import sys
 
 import pytest
 
-from bench.loadtest import LoadTest, Options
+from bench.loadtest import LoadTest, Options, expected_external_effects
 
 pytestmark = pytest.mark.slow
 
@@ -48,7 +48,35 @@ def test_chaos_run_keeps_every_invariant(tmp_path):
     assert report["counts"]["total"] == report["tasks"]
     # The chaos must actually have happened, otherwise the test proves nothing.
     assert report["chaos"]["kills"] >= 1
+    assert report["chaos"]["db_locks"] >= 1
+    assert report["checks"]["worker_kills_happened"]
+    assert report["checks"]["lock_injection_happened"]
     assert report["events"].get("lease_expired_reclaimed", 0) >= 1
+
+
+def test_the_audit_fails_when_the_chaos_never_landed(tmp_path):
+    """A run that could not inject its chaos must not report success.
+
+    ``hold_lock()`` used to give up instantly when the worker pool already held
+    the write lock, so a fast machine could finish a whole "chaos" run having
+    injected a single lock — and pass.
+    """
+    options = Options(
+        tasks=8,
+        procs=1,
+        threads=1,
+        external_every=1_000,
+        hang_tasks=0,
+        workdir=tmp_path,
+    )
+    harness = LoadTest(options)
+    specs = harness.prepare()
+    harness.kill_attempts = 1
+    harness.lock_attempts = 1
+    report = harness.audit(specs, expected_external_effects(specs))
+    assert report["checks"]["worker_kills_happened"] is False
+    assert report["checks"]["lock_injection_happened"] is False
+    assert report["ok"] is False
 
 
 def test_loadtest_module_is_runnable_as_a_script(tmp_path):

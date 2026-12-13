@@ -177,8 +177,10 @@ class LoadTest:
         self.external_path = options.workdir / "external.db"
         self.workers: dict[str, subprocess.Popen] = {}
         self.kills = 0
+        self.kill_attempts = 0
         self.spawns = 0
         self.locks = 0
+        self.lock_attempts = 0
         self.started = time.monotonic()
         self.log_path = options.workdir / "workers.log"
 
@@ -263,6 +265,7 @@ class LoadTest:
         self.spawns += 1
 
     def kill(self, worker_id: str) -> None:
+        self.kill_attempts += 1
         process = self.workers.get(worker_id)
         if process is None or process.poll() is not None:
             return
@@ -279,15 +282,21 @@ class LoadTest:
             self.spawn(f"w{self.spawns:03d}")
 
     def hold_lock(self) -> None:
-        """Take the write lock away from the workers for a moment."""
-        conn = sqlite3.connect(str(self.db_path), isolation_level=None, timeout=0.0)
+        """Take the write lock away from the workers for a moment.
+
+        The wait must not be zero: with ``busy_timeout = 0`` the injector loses
+        the race against a saturated worker pool and silently injects nothing,
+        which is a chaos run that passes without having tested locks at all.
+        """
+        self.lock_attempts += 1
+        conn = sqlite3.connect(str(self.db_path), isolation_level=None, timeout=0.25)
         try:
-            conn.execute("PRAGMA busy_timeout = 0")
+            conn.execute("PRAGMA busy_timeout = 250")
             conn.execute("BEGIN IMMEDIATE")
             time.sleep(self.options.lock_hold_ms / 1000.0)
             conn.execute("ROLLBACK")
             self.locks += 1
-        except sqlite3.Error:  # pragma: no cover - the lock is best effort
+        except sqlite3.Error:
             pass
         finally:
             conn.close()
@@ -419,6 +428,10 @@ class LoadTest:
             "every_expected_effect_applied": external["effects"] == expected_effects,
             "ledger_matches_the_plan": external["ledger"] == expected_ledger,
             "nothing_left_blocked": not unfinished,
+            # A chaos run that could not inject its chaos proves nothing, so
+            # the audit fails instead of passing vacuously.
+            "worker_kills_happened": self.kill_attempts == 0 or self.kills > 0,
+            "lock_injection_happened": self.lock_attempts == 0 or self.locks > 0,
         }
         return {
             "ok": all(checks.values()),
@@ -434,8 +447,10 @@ class LoadTest:
             "events": event_counts,
             "chaos": {
                 "kills": self.kills,
+                "kill_attempts": self.kill_attempts,
                 "worker_spawns": self.spawns,
                 "db_locks": self.locks,
+                "db_lock_attempts": self.lock_attempts,
                 "elapsed_s": round(time.monotonic() - self.started, 1),
             },
         }

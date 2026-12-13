@@ -108,22 +108,26 @@ Full chaos run on the development machine (Windows, Python 3.12), reproduced by
 | --- | --- |
 | Tasks submitted | 10 004 (10 000 work tasks + 4 deliberately hung) — the whole batch was submitted **twice**, the duplicate inserted 0 rows |
 | Worker processes | 16, each with 2 threads, restarted as they were killed |
-| Worker kills | 264 hard kills (`process.kill()`), 313 worker spawns |
-| Database locks | 45 externally held `BEGIN IMMEDIATE` transactions |
-| Elapsed | 188.7 s (≈ 53 tasks/s) |
+| Worker kills | 206 hard kills out of 206 attempts, 252 worker spawns |
+| Database locks | 48 externally held `BEGIN IMMEDIATE` transactions out of 49 attempts |
+| Elapsed | 187.4 s (≈ 53 tasks/s) |
 | Outcome | 10 000 `succeeded`, 4 `failed` (the hung tasks, failed by their own `timeout_ms`), 0 pending, 0 running, 0 blocked |
-| Recovery | 375 expired leases reclaimed, 563 lease losses observed, 190 completions and 7 failures fenced out, 425 retries scheduled |
+| Recovery | 304 expired leases reclaimed, 528 lease losses observed, 177 completions and 3 failures fenced out, 419 retries scheduled |
 | External effects | 2 000 applied, 2 000 expected, **0 duplicates**, 0 missing, 0 orphans, empty ledger drift |
-| Injected external faults | 67 refused before the effect, 60 responses lost after the effect, 17 process kills before the effect, 16 after it, 139 duplicate-key calls |
+| Injected external faults | 57 refused before the effect, 64 responses lost after the effect, 16 process kills before the effect, 14 after it, 122 duplicate-key calls |
 | `verify()` | no invariant violations |
 
-All 11 audit checks pass (`ok: true`), including `no_lost_tasks`,
-`all_tasks_terminal`, `no_unexpected_failures`, `store_invariants_hold`,
-`no_duplicate_effects`, `no_missing_effects`, `no_orphan_effects`,
-`no_ledger_drift`, `every_expected_effect_applied`, `ledger_matches_the_plan`
-and `nothing_left_blocked`.
+All 13 audit checks pass (`ok: true`): `no_lost_tasks`, `all_tasks_terminal`,
+`no_unexpected_failures`, `store_invariants_hold`, `no_duplicate_effects`,
+`no_missing_effects`, `no_orphan_effects`, `no_ledger_drift`,
+`every_expected_effect_applied`, `ledger_matches_the_plan`,
+`nothing_left_blocked`, plus `worker_kills_happened` and
+`lock_injection_happened` — the last two fail the run if the chaos could not be
+injected at all, so a pass is not vacuous.
 
-The test suite is **257 tests**, all passing (`python -m pytest`, ≈ 130 s).
+The test suite is **258 tests**, all passing (`python -m pytest`, ≈ 135 s).
+The same chaos harness runs on every push in GitHub Actions on
+`ubuntu-latest`; its report is uploaded as the `loadtest-report` artifact.
 
 ---
 

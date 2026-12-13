@@ -68,8 +68,8 @@ this to check that no confirmed operation is applied twice.
 * **One writer at a time.** SQLite serialises writes. `BEGIN IMMEDIATE` plus a
   busy timeout plus whole-transaction retry makes contention correct but not
   free: throughput is bounded by the single-writer lock. The published chaos run
-  executed 10 004 tasks in 188.7 s — about 53 tasks/second — with 16 worker
-  processes and 264 process kills; a workload with heavier handlers or larger
+  executed 10 004 tasks in 187.4 s — about 53 tasks/second — with 16 worker
+  processes and 206 process kills; a workload with heavier handlers or larger
   payloads will be slower.
 * **Clocks must agree.** Lease expiry, backoff and priority aging all use each
   process's own `time.time()`. On one host this is fine. Across hosts, clock

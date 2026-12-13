@@ -161,8 +161,8 @@ defect dangerous.
 
 `fault_rules` is now keyed by `(operation, mode)` and `_consume_fault()` rolls
 each armed mode independently. The published chaos run shows all four firing:
-67 refusals before the effect, 60 lost responses after it, 17 process kills
-before the effect and 16 after it — with zero duplicate effects.
+57 refusals before the effect, 64 lost responses after it, 16 process kills
+before the effect and 14 after it — with zero duplicate effects.
 
 Pinned by `tests/test_external.py::test_several_fault_modes_can_be_armed_for_one_operation`
 and `::test_rearming_a_fault_mode_replaces_only_that_mode`.
@@ -202,7 +202,7 @@ and `::test_worker_acknowledges_a_cancellation`.
 
 ---
 
-## 2. CLI and CI defects
+## 2. CLI, CI and harness defects
 
 ### D12 — Shared options were rejected before the subcommand
 
@@ -251,6 +251,25 @@ installing `.[dev]` in the `load` job, and pinned by
 `tests/test_ci_config.py`, which reads the workflow and fails if any job that
 invokes `pytest` does not install the dev extra — verified to fail against the
 broken version of the file.
+
+### D18 — The lock injector gave up instantly, so a fast machine could pass a chaos run that injected almost no locks
+
+The first green CI run of the published repository reported `ok: true` for the
+full 10 004-task chaos run — with `db_locks: 1`. `hold_lock()` opened its
+connection with `timeout=0.0` and `PRAGMA busy_timeout = 0`, so whenever the 16
+workers already held the write lock the injector raised `SQLITE_BUSY`, swallowed
+it, and counted nothing. The faster the machine, the less chaos it delivered,
+and nothing in the report said so. This is the same failure mode as D11: a
+passing run that silently skipped the scenario it claims to cover.
+
+`hold_lock()` now waits up to 250 ms for the lock, the report carries
+`db_lock_attempts` next to `db_locks` (and `kill_attempts` next to `kills`),
+and the audit fails with `lock_injection_happened` / `worker_kills_happened` if
+chaos was requested but never delivered. The in-suite chaos test asserts
+`db_locks >= 1` as well.
+
+Pinned by `tests/test_load.py::test_the_audit_fails_when_the_chaos_never_landed`
+and `::test_chaos_run_keeps_every_invariant`.
 
 ---
 
