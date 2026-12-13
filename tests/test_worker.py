@@ -476,6 +476,27 @@ def test_stop_when_idle_exits_the_loop(live_store, registry):
     assert live_store.is_idle()
 
 
+def test_stop_when_idle_ignores_task_types_the_worker_cannot_claim(live_store, registry):
+    """A filtered worker must not hang waiting for work it can never take."""
+    live_store.add_tasks([spec("a", "noop"), spec("b", "compute")])
+    worker = Worker(
+        live_store,
+        registry,
+        _config("w1", stop_when_idle=True, types=("compute",)),
+    )
+    stats = worker.run()
+    assert stats.completed == 1
+    assert live_store.get_task("a").state is TaskState.PENDING
+    assert live_store.get_task("b").state is TaskState.SUCCEEDED
+
+
+def test_is_idle_can_be_scoped_to_task_types(store):
+    store.add_tasks([spec("a", "noop"), spec("b", "compute")])
+    assert store.is_idle() is False
+    assert store.is_idle(types=("compute",)) is False
+    assert store.is_idle(types=("echo",)) is True
+
+
 def test_graceful_shutdown_releases_in_flight_leases(live_store, registry):
     gate = threading.Event()
     started = threading.Event()

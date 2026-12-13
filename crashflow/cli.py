@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import socket
+import sqlite3
 import sys
 import uuid
 from collections.abc import Sequence
@@ -14,6 +15,7 @@ from pathlib import Path
 
 from crashflow import __version__
 from crashflow.db import Database
+from crashflow.errors import CrashFlowError
 from crashflow.external import ExternalService, open_client
 from crashflow.handlers import default_registry
 from crashflow.models import TaskSpec
@@ -35,6 +37,12 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     parsed at the top level. Real defaults are applied in :func:`main`.
     """
     parser.add_argument("--db", default=argparse.SUPPRESS, help="path to the CrashFlow database")
+    parser.add_argument(
+        "--log-level",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+        default=argparse.SUPPRESS,
+        help="logging verbosity",
+    )
     parser.add_argument(
         "--busy-timeout-ms",
         type=int,
@@ -61,6 +69,7 @@ _COMMON_DEFAULTS: dict[str, object] = {
     "durability": "normal",
     "aging_ms": 1_000,
     "no_events": False,
+    "log_level": "WARNING",
 }
 
 
@@ -326,12 +335,6 @@ def cmd_simulator(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="crashflow", description=__doc__)
     parser.add_argument("--version", action="version", version=f"crashflow {__version__}")
-    parser.add_argument(
-        "--log-level",
-        default="WARNING",
-        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
-        help="logging verbosity for the run command",
-    )
     _add_common(parser)
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -453,6 +456,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:  # pragma: no cover - interactive
         print("interrupted", file=sys.stderr)
         return 130
+    except CrashFlowError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except sqlite3.Error as exc:
+        print(f"database error: {exc}", file=sys.stderr)
+        return 2
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

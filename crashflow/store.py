@@ -1002,10 +1002,23 @@ class TaskStore:
             for r in rows
         ]
 
-    def is_idle(self) -> bool:
-        row = self.db.query_one(
-            "SELECT COUNT(*) AS n FROM tasks WHERE state IN ('pending', 'running')"
-        )
+    def is_idle(self, *, types: Sequence[str] | None = None) -> bool:
+        """True when nothing is pending or running, optionally scoped to task types.
+
+        A worker restricted to some types must not wait for work it can never
+        claim, otherwise ``--once`` would never terminate.
+        """
+        if not types:
+            row = self.db.query_one(
+                "SELECT COUNT(*) AS n FROM tasks WHERE state IN ('pending', 'running')"
+            )
+        else:
+            marks = ",".join("?" * len(types))
+            row = self.db.query_one(
+                "SELECT COUNT(*) AS n FROM tasks WHERE state IN ('pending', 'running')"
+                f" AND type IN ({marks})",
+                tuple(types),
+            )
         return row["n"] == 0
 
     def wait_idle(self, timeout_ms: int = 60_000, poll_ms: int = 50) -> bool:

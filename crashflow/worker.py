@@ -262,7 +262,7 @@ class Worker:
                 if (
                     self.config.stop_when_idle
                     and not self._state.inflight
-                    and self.store.is_idle()
+                    and self.store.is_idle(types=self.config.types)
                 ):
                     return
                 self._stop.wait(idle_wait / 1000.0)
