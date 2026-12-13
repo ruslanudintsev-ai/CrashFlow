@@ -10,7 +10,6 @@ from crashflow.errors import CycleDetected, DuplicateTask, InvalidTask, TaskNotF
 from crashflow.models import TaskSpec, TaskState
 from tests.helpers import spec
 
-
 # ------------------------------------------------------------------- submission
 
 

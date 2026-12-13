@@ -179,7 +179,7 @@ class TaskRow:
         )
 
     def to_dict(self) -> dict:
-        data = {
+        return {
             "id": self.id,
             "type": self.type,
             "payload": self.payload,
@@ -207,4 +207,3 @@ class TaskRow:
             "error": self.error,
             "deps": list(self.deps),
         }
-        return data

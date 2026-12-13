@@ -112,9 +112,21 @@ CREATE INDEX IF NOT EXISTS idx_events_type ON events(event, seq);
 """
 
 _SEED = (
-    ("INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING", "schema_version", str(SCHEMA_VERSION)),
-    ("INSERT INTO counters(name, value) VALUES (?, ?) ON CONFLICT(name) DO NOTHING", "fencing", 0),
-    ("INSERT INTO control(key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING", "shutdown_requested_at", 0),
+    (
+        "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
+        "schema_version",
+        str(SCHEMA_VERSION),
+    ),
+    (
+        "INSERT INTO counters(name, value) VALUES (?, ?) ON CONFLICT(name) DO NOTHING",
+        "fencing",
+        0,
+    ),
+    (
+        "INSERT INTO control(key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING",
+        "shutdown_requested_at",
+        0,
+    ),
 )
 
 

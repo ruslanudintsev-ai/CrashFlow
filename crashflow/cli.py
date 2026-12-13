@@ -286,7 +286,12 @@ def cmd_verify(args: argparse.Namespace) -> int:
             finally:
                 service.close()
             report["external_audit"] = audit
-            if audit["duplicate_effects"] or audit["ledger_drift"] or audit["missing_effects"]:
+            if (
+                audit["duplicate_effects"]
+                or audit["ledger_drift"]
+                or audit["missing_effects"]
+                or audit["orphan_effects"]
+            ):
                 problems = problems + [{"kind": "external_audit_failed"}]
         report["ok"] = not problems
         _print(report, as_json=True)

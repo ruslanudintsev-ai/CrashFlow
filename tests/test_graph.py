@@ -33,7 +33,7 @@ def test_cycle_reported_is_a_real_closed_walk():
     assert cycle[0] == cycle[-1]
     # every consecutive pair must be an edge in the dependency direction
     edge_set = set(edges)
-    for left, right in zip(cycle, cycle[1:]):
+    for left, right in zip(cycle, cycle[1:], strict=False):
         assert (left, right) in edge_set
 
 

@@ -23,7 +23,9 @@ def run_cli(*argv: str, db: Path | None = None, expect: int | None = 0) -> tuple
     if db is not None:
         args = ["--db", str(db), *args]
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(REPO_ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    env["PYTHONPATH"] = str(REPO_ROOT) + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
+    )
     proc = subprocess.run(
         [sys.executable, "-m", "crashflow", *args],
         env=env,

@@ -122,7 +122,8 @@ def spawn_worker(
     if external is not None:
         cmd += ["--external", external]
     cmd += list(extra)
-    stderr = open(stderr_path, "wb") if stderr_path else subprocess.DEVNULL
+    # The file must stay open for the lifetime of the child process.
+    stderr = open(stderr_path, "wb") if stderr_path else subprocess.DEVNULL  # noqa: SIM115
     return subprocess.Popen(
         cmd,
         env=env,

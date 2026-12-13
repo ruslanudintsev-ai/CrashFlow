@@ -10,7 +10,6 @@ from crashflow.models import TaskState
 from crashflow.retry import RetryPolicy
 from tests.helpers import spec
 
-
 # ------------------------------------------------------------------- pure policy
 
 

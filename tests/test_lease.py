@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import pytest
-
 from crashflow.models import TaskState
 from tests.helpers import spec
-
 
 # --------------------------------------------------------------------- heartbeat
 
@@ -187,7 +184,7 @@ def test_reclaim_does_not_consume_the_retry_budget(store, clock):
 
 def test_reclaim_is_bounded_by_max_reclaims(store, clock):
     store.add_tasks([spec("a", max_reclaims=1), spec("b", deps=["a"])])
-    for expected in (1, 2):
+    for _ in (1, 2):
         store.claim("w1")
         clock.advance(10_001)
         assert store.reclaim_expired() == 1
