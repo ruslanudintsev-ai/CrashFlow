@@ -277,7 +277,9 @@ class TaskStore:
 
         return self.db.write(body)
 
-    def _assert_equivalent(self, conn: sqlite3.Connection, spec: TaskSpec, row: sqlite3.Row) -> None:
+    def _assert_equivalent(
+        self, conn: sqlite3.Connection, spec: TaskSpec, row: sqlite3.Row
+    ) -> None:
         deps = tuple(
             r["depends_on_id"]
             for r in conn.execute(
@@ -488,7 +490,9 @@ class TaskStore:
                         )
                     else:  # pragma: no cover - owner mismatch only
                         result.lost.add(task_id)
-                        self._event(conn, now, "lease_lost", task_id, worker_id, token, None, "owner")
+                        self._event(
+                            conn, now, "lease_lost", task_id, worker_id, token, None, "owner"
+                        )
                 else:
                     result.lost.add(task_id)
                     self._event(conn, now, "lease_lost", task_id, worker_id, token, None, "fenced")
@@ -510,14 +514,50 @@ class TaskStore:
         now = self.clock.now_ms()
 
         def body(conn: sqlite3.Connection) -> bool:
+            row = conn.execute(
+                "SELECT state, fencing_token, cancel_requested FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is None or row["state"] != "running" or row["fencing_token"] != fencing_token:
+                self._event(
+                    conn,
+                    now,
+                    "completion_fenced_out",
+                    task_id,
+                    worker_id,
+                    fencing_token,
+                    None,
+                    None,
+                )
+                return False
+            if row["cancel_requested"]:
+                # Cancellation was requested while the handler was running. A
+                # late result must not resurrect the task, otherwise "cancel"
+                # would silently fail.
+                cur = conn.execute(
+                    "UPDATE tasks SET state = 'cancelled', error = 'cancelled',"
+                    " finished_at = ?, updated_at = ?, owner = NULL,"
+                    " lease_expires_at = NULL, fencing_token = NULL, result = NULL"
+                    " WHERE id = ? AND state = 'running' AND fencing_token = ?",
+                    (now, now, task_id, fencing_token),
+                )
+                if cur.rowcount == 0:  # pragma: no cover - defensive
+                    return False
+                self._event(
+                    conn, now, "cancelled", task_id, worker_id, fencing_token, None,
+                    {"reason": "cancelled after the handler returned"},
+                )
+                self._block_dependents(conn, now, task_id, f"dependency {task_id!r} cancelled")
+                return False
             cur = conn.execute(
                 "UPDATE tasks SET state = 'succeeded', result = ?, finished_at = ?,"
                 " updated_at = ?, owner = NULL, lease_expires_at = NULL,"
                 " fencing_token = NULL, error = NULL"
-                " WHERE id = ? AND state = 'running' AND fencing_token = ?",
+                " WHERE id = ? AND state = 'running' AND fencing_token = ?"
+                "   AND cancel_requested = 0",
                 (_json(result), now, now, task_id, fencing_token),
             )
-            if cur.rowcount == 0:
+            if cur.rowcount == 0:  # pragma: no cover - cancelled between read and write
                 self._event(
                     conn,
                     now,
@@ -560,7 +600,8 @@ class TaskStore:
 
         def body(conn: sqlite3.Connection) -> bool:
             row = conn.execute(
-                "SELECT state, fencing_token, attempt, max_attempts FROM tasks WHERE id = ?",
+                "SELECT state, fencing_token, attempt, max_attempts, cancel_requested"
+                " FROM tasks WHERE id = ?",
                 (task_id,),
             ).fetchone()
             if row is None or row["state"] != "running" or row["fencing_token"] != fencing_token:
@@ -575,6 +616,25 @@ class TaskStore:
                     {"error": error},
                 )
                 return False
+            if row["cancel_requested"]:
+                # A cancelled task must never go back into the queue: claim()
+                # skips cancel_requested rows, so a retry would be stuck
+                # forever. Honour the cancellation instead.
+                cur = conn.execute(
+                    "UPDATE tasks SET state = 'cancelled', error = 'cancelled',"
+                    " finished_at = ?, updated_at = ?, owner = NULL,"
+                    " lease_expires_at = NULL, fencing_token = NULL"
+                    " WHERE id = ? AND state = 'running' AND fencing_token = ?",
+                    (now, now, task_id, fencing_token),
+                )
+                if cur.rowcount == 0:  # pragma: no cover - defensive
+                    return False
+                self._event(
+                    conn, now, "cancelled", task_id, worker_id, fencing_token, None,
+                    {"reason": "cancelled while failing", "error": error},
+                )
+                self._block_dependents(conn, now, task_id, f"dependency {task_id!r} cancelled")
+                return True
             attempt = row["attempt"] + 1
             if permanent or attempt >= row["max_attempts"]:
                 cur = conn.execute(
@@ -649,7 +709,12 @@ class TaskStore:
         return self.db.write(body)
 
     def release(self, worker_id: str, leases: Sequence[tuple[str, int]]) -> int:
-        """Give leases back without consuming a retry attempt (graceful shutdown)."""
+        """Give leases back without consuming a retry attempt (graceful shutdown).
+
+        A task that was asked to be cancelled is *not* put back into the queue:
+        ``claim()`` skips cancel-flagged rows, so releasing it would leave a
+        task nobody can ever pick up. It is cancelled instead.
+        """
         if not leases:
             return 0
         now = self.clock.now_ms()
@@ -660,7 +725,8 @@ class TaskStore:
                 cur = conn.execute(
                     "UPDATE tasks SET state = 'pending', owner = NULL, fencing_token = NULL,"
                     " lease_expires_at = NULL, next_run_at = ?, updated_at = ?"
-                    " WHERE id = ? AND fencing_token = ? AND state = 'running' AND owner = ?",
+                    " WHERE id = ? AND fencing_token = ? AND state = 'running' AND owner = ?"
+                    "   AND cancel_requested = 0",
                     (now, now, task_id, token, worker_id),
                 )
                 if cur.rowcount == 1:
@@ -668,6 +734,21 @@ class TaskStore:
                     self._event(
                         conn, now, "released", task_id, worker_id, token, None, None
                     )
+                    continue
+                cur = conn.execute(
+                    "UPDATE tasks SET state = 'cancelled', error = 'cancelled',"
+                    " finished_at = ?, updated_at = ?, owner = NULL,"
+                    " lease_expires_at = NULL, fencing_token = NULL"
+                    " WHERE id = ? AND fencing_token = ? AND state = 'running' AND owner = ?"
+                    "   AND cancel_requested = 1",
+                    (now, now, task_id, token, worker_id),
+                )
+                if cur.rowcount == 1:
+                    self._event(
+                        conn, now, "cancelled", task_id, worker_id, token, None,
+                        {"reason": "cancelled during shutdown"},
+                    )
+                    self._block_dependents(conn, now, task_id, f"dependency {task_id!r} cancelled")
             return released
 
         return self.db.write(body)
@@ -884,7 +965,9 @@ class TaskStore:
                 tuple(chunk),
             )
 
-    def _block_dependents(self, conn: sqlite3.Connection, now: int, task_id: str, reason: str) -> None:
+    def _block_dependents(
+        self, conn: sqlite3.Connection, now: int, task_id: str, reason: str
+    ) -> None:
         rows = conn.execute(
             "WITH RECURSIVE d(id) AS ("
             "  SELECT task_id FROM task_deps WHERE depends_on_id = :root"
@@ -1090,6 +1173,14 @@ class TaskStore:
             " WHERE state <> 'running' AND fencing_token IS NOT NULL"
         ):
             add("stale_fencing_token", task_id=row["id"], token=row["fencing_token"])
+
+        # claim() skips cancel-flagged rows, so a pending task that still carries
+        # the flag can never run and can never be reclaimed: it would wedge the
+        # graph forever.
+        for row in self.db.query(
+            "SELECT id FROM tasks WHERE state = 'pending' AND cancel_requested = 1"
+        ):
+            add("pending_with_cancel_flag", task_id=row["id"])
 
         ids = [r["id"] for r in self.db.query("SELECT id FROM tasks")]
         edges = [

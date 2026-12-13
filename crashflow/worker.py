@@ -370,6 +370,9 @@ class Worker:
 
             if ctx.notes and isinstance(result, dict):
                 result = {**result, "_notes": ctx.notes}
+            # Deliberately no client-side check of the lease here: the write is
+            # authoritative, and only it can tell a lost lease from a
+            # cancellation, both of which must leave an event behind.
             if self.store.complete(claim.id, claim.fencing_token, result, worker_id=worker_id):
                 self.stats.completed += 1
             else:

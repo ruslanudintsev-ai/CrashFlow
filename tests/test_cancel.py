@@ -133,3 +133,46 @@ def test_cancelling_a_dependency_of_a_running_task_flags_only_downstream(store):
     store.cancel("b")
     assert store.cancel_running("b", second.fencing_token) is True
     assert store.is_idle()
+
+
+def test_a_failing_cancelled_task_is_cancelled_not_requeued(store):
+    """A retry would be unclaimable forever: claim() skips cancel-flagged rows."""
+    store.add_tasks([spec("a"), spec("b", deps=["a"])])
+    claim = store.claim("w1")[0]
+    assert store.cancel("a") == "cancel_requested"
+    assert store.fail("a", claim.fencing_token, "boom") is True
+    row = store.get_task("a")
+    assert row.state is TaskState.CANCELLED
+    assert row.attempt == 0, "a cancellation must not consume a retry attempt"
+    assert store.get_task("b").state is TaskState.BLOCKED
+    assert store.is_idle()
+    assert store.verify() == []
+
+
+def test_releasing_a_cancelled_task_during_shutdown_cancels_it(store):
+    store.add_task(spec("a"))
+    claim = store.claim("w1")[0]
+    store.cancel("a")
+    assert store.release("w1", [("a", claim.fencing_token)]) == 0
+    assert store.get_task("a").state is TaskState.CANCELLED
+    assert store.is_idle()
+    assert store.verify() == []
+
+
+def test_a_late_result_cannot_resurrect_a_cancelled_task(store):
+    store.add_tasks([spec("a"), spec("b", deps=["a"])])
+    claim = store.claim("w1")[0]
+    store.cancel("a")
+    assert store.complete("a", claim.fencing_token, {"ok": True}) is False
+    assert store.get_task("a").state is TaskState.CANCELLED
+    assert store.get_task("a").result is None
+    assert store.get_task("b").state is TaskState.BLOCKED
+
+
+def test_verify_detects_a_pending_task_that_can_never_be_claimed(store):
+    store.add_task(spec("a"))
+    store.db.execute("UPDATE tasks SET cancel_requested = 1 WHERE id = 'a'")
+    kinds = {p["kind"] for p in store.verify()}
+    assert "pending_with_cancel_flag" in kinds
+    # And the task really is unclaimable, which is why the invariant matters.
+    assert store.claim("w1") == []
