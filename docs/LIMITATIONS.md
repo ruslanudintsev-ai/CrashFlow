@@ -39,11 +39,12 @@ If the receiver satisfies R1–R5, ordinary retry and lease-recovery paths can
 repeat the request with the same key and achieve effectively-once effects in
 practice. This is the cooperative-receiver path: a retry is safe because the
 receiver deduplicates it. If the receiver does not satisfy these requirements
-— for example a plain `POST /charge` with no
-idempotency support — then a crash between "effect applied" and "result stored"
-**will** produce a duplicate effect, and no amount of work on the engine side
-can prevent it. That is a fundamental limit of distributed systems, not a gap
-in this implementation.
+— for example a plain `POST /charge` with no idempotency support — a retry after
+an ambiguous failure **can** produce a duplicate effect if the original request
+already took effect. A crash by itself does not mean the effect was applied;
+the risk is that CrashFlow cannot infer the remote outcome and an ordinary retry
+may repeat a request that did take effect. This is a fundamental limit of
+distributed systems, not a gap in this implementation.
 
 This path is separate from the agent integration's **open uncertain-effect
 marker**. When a handler brackets a non-idempotent action with a marker and
@@ -62,8 +63,11 @@ this to check that no confirmed operation is applied twice.
 
 ### What CrashFlow guarantees on its own side
 
-* A task is never lost: it stays in the database until it reaches a terminal
-  state, and a crash returns it to `pending` rather than dropping it.
+* A task is never silently dropped: it stays in the database. Interrupted work
+  is made retryable when policy permits; an open uncertain-effect marker parks
+  it in `unknown`, and an approval request parks it in `awaiting_approval`.
+  These are nonterminal states and can wait indefinitely for operator or
+  reconciliation action. Retry limits can also end in `failed`.
 * A task never runs with an unmet dependency (checked by `verify()`).
 * A stale worker can never write task state: every write is fenced by token.
 * A hung handler cannot wedge a worker forever: the heartbeat thread enforces
@@ -227,17 +231,15 @@ on systems CrashFlow does not control.
 
 ## 7. Summary of the honest claim
 
-> CrashFlow executes every submitted task to a terminal state exactly once
-> *as a task*, even under arbitrary process kills, and never re-applies a
-> confirmed external operation **provided the receiver honours R1–R5 above**
-> and repeated requests use the same stable key. With a cooperative idempotent
-> receiver, automatic retries can repeat safely. For a non-idempotent action
-> recorded by an open uncertain-effect marker, CrashFlow instead parks the task
-> in `unknown`; an operator or reconciliation code must verify external state
-> before resolving it, and may authorize `retry` only when repeating is safe.
-> Without those receiver guarantees, external effects are at-least-once, and
-> duplicates are possible in the window between committing an effect and
-> recording its result. Closing a marker with
-> `end_uncertain_effect(effect, confirmed_state)` records the confirmation
-> atomically with the close, and approval decisions bind to the exact action
-> and canonical request details.
+> CrashFlow durably records task transitions, but task execution is retryable
+> and may run more than once. `succeeded`, `failed`, `cancelled`, and `blocked`
+> are terminal states; `unknown` and `awaiting_approval` are nonterminal and
+> require reconciliation or an approval decision to proceed. With a cooperative
+> idempotent receiver that honours R1–R5 above, retries can safely repeat the
+> same keyed request. Without those receiver guarantees, an ambiguous outcome
+> followed by a retry can duplicate an effect that already happened. For a
+> non-idempotent action recorded by an open uncertain-effect marker, CrashFlow
+> parks the task in `unknown` instead of retrying automatically. Closing a
+> marker with `end_uncertain_effect(effect, confirmed_state)` records the
+> confirmation atomically with the close, and approval decisions bind to the
+> exact action and canonical request details.
