@@ -246,6 +246,78 @@ task is `pending`.
 Pinned by `tests/test_store.py::test_add_dependency_rejects_a_task_that_is_not_pending`
 and `tests/test_dependencies.py::test_add_dependency_on_a_succeeded_task_leaves_the_task_runnable`.
 
+### D21 — A handler returning a non-serialisable value left the task `running` until it burned through its reclaim budget
+
+The claim path validates everything a task is given, but nothing validated what
+a handler gives back. `store.complete()` serialises the result with
+`json.dumps(..., sort_keys=True)`, which raises `ValueError` on a circular
+structure and `TypeError` on a dict whose keys cannot be ordered (`{1: ..., "two": ...}`).
+That exception escaped `Worker._execute()` after the `try` that maps handler
+errors, so:
+
+* under `run()` the executor thread logged nothing, the task stayed `running`
+  and was eventually reclaimed by lease expiry — repeating the handler until
+  `max_reclaims` was exhausted and failing with the misleading "lease expired
+  too many times";
+* under `run_once()` the exception leaked to the caller.
+
+The completion call is now wrapped: `(TypeError, ValueError, RecursionError)`
+from `store.complete()` fails the task through the normal `store.fail()` path
+with `result is not JSON-serialisable: ...`, so it retries and fails on its
+real attempt budget and never sits `running`.
+
+Pinned by `tests/test_worker.py::test_a_non_serialisable_result_fails_the_task_instead_of_wedging_it`,
+`::test_a_result_whose_keys_cannot_be_sorted_fails_cleanly` and
+`::test_a_non_serialisable_result_uses_the_normal_retry_budget`.
+
+### D22 — `TaskSpec` accepted malformed payloads, dependencies and limits
+
+The dataclass only checked that ids were non-empty. `payload=5`, `[1, 2]` or
+`("a", 1)` crashed later inside `json.dumps` with a raw `TypeError`; `deps="bc"`
+was silently split into `("b", "c")`; a non-string `type` or string limits such
+as `max_attempts="3"` were stored and only surfaced as odd SQL behaviour.
+`TaskSpec.__post_init__` now validates each field up front and raises
+`ValueError`: payload must be a JSON object (or `None`, normalised to `{}`),
+`deps` must be a sequence of non-empty strings (not a `str`) with duplicates
+removed, `id`/`type` must be non-empty strings, and the four limits must be
+integers in range.
+
+Pinned by `tests/test_store.py::test_task_spec_rejects_a_payload_that_is_not_an_object`,
+`::test_task_spec_rejects_malformed_deps_and_type` and
+`::test_task_spec_rejects_non_integer_limits`.
+
+### D23 — `submit` and `add` leaked tracebacks on malformed input
+
+`TaskSpec.from_json()` raised `KeyError` for a line missing `id` and
+`TypeError` for a JSON line that was not an object (e.g. `[]`), neither of
+which `main()` catches, so `crashflow submit` printed a traceback instead of a
+clean error. `from_json()` now converts every malformed shape into a
+`ValueError` with a readable message, and `cmd_submit()` prefixes parse errors
+with `line N:` so a bad line in a large file can be found. The CLI's `add
+--payload 5` path, which previously produced the raw `TypeError` from D22, now
+exits 2 with `error: payload must be a JSON object`.
+
+Pinned by `tests/test_store.py::test_from_json_reports_a_malformed_spec_as_a_value_error`,
+`tests/test_cli.py::test_add_rejects_a_non_object_payload_with_a_clean_error`
+and `::test_submit_reports_a_bad_line_with_its_line_number`.
+
+### D24 — A stale handler could un-track the next attempt of the same task
+
+`Worker._untrack(task_id, ...)` removed the in-flight entry by id alone. If a
+handler from an earlier attempt was still running when the same worker claimed
+the task again (after a `requeue()`, or after the heartbeat timed it out and a
+reclaim handed it back), the old handler's `finally` popped the *new* attempt's
+tracking entry. From then on that attempt got no lease renewal, no cancellation
+observation and no timeout enforcement from this worker — the task could be
+reclaimed again while the handler was still healthy, wasting attempts. The
+same race existed even without a second claim: `_untrack` could drop an entry
+that had already been replaced.
+
+`_untrack()` now removes the entry only if it is the same `_Inflight` object
+(`is inflight`), so a stale attempt can never remove a newer one's bookkeeping.
+
+Pinned by `tests/test_worker.py::test_a_stale_handler_cannot_untrack_the_next_attempt`.
+
 ---
 
 ## 2. CLI, CI and harness defects

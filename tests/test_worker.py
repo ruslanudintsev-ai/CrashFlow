@@ -604,3 +604,107 @@ def test_unknown_handler_error_is_a_handler_error(registry):
     with pytest.raises(HandlerError):
         registry.get("nope")
     assert "noop" in registry.names()
+
+
+# ----------------------------------------------- results and attempt bookkeeping
+
+
+def test_a_non_serialisable_result_fails_the_task_instead_of_wedging_it(
+    store, registry, clock
+):
+    def circular(ctx: ExecutionContext):
+        out: dict = {}
+        out["self"] = out
+        return out
+
+    registry.register("circular", circular)
+    store.add_task(spec("t", "circular", max_attempts=1))
+    stats = drain(store, registry, clock=clock)
+    row = store.get_task("t")
+    assert row.state is TaskState.FAILED
+    assert "JSON-serialisable" in row.error
+    assert row.reclaims == 0
+    assert stats.failed == 1
+    assert store.verify() == []
+
+
+def test_a_result_whose_keys_cannot_be_sorted_fails_cleanly(store, registry, clock):
+    def mixed(ctx: ExecutionContext):
+        return {1: "one", "two": 2}
+
+    registry.register("mixed", mixed)
+    store.add_task(spec("t", "mixed", max_attempts=1))
+    stats = drain(store, registry, clock=clock)
+    assert store.get_task("t").state is TaskState.FAILED
+    assert "JSON-serialisable" in store.get_task("t").error
+    assert stats.failed == 1
+
+
+def test_a_non_serialisable_result_uses_the_normal_retry_budget(store, registry, clock):
+    def circular(ctx: ExecutionContext):
+        out: dict = {}
+        out["self"] = out
+        return out
+
+    registry.register("circular", circular)
+    store.add_task(spec("t", "circular", max_attempts=2))
+    stats = drain(store, registry, clock=clock)
+    row = store.get_task("t")
+    assert row.state is TaskState.FAILED
+    assert row.attempt == 2
+    assert row.runs == 2
+    assert row.reclaims == 0
+    assert stats.failed == 2
+    assert store.verify() == []
+
+
+def test_a_stale_handler_cannot_untrack_the_next_attempt(live_store, registry):
+    run1_started = threading.Event()
+    run2_started = threading.Event()
+    release1 = threading.Event()
+    release2 = threading.Event()
+
+    def gated(ctx: ExecutionContext):
+        if ctx.runs == 1:
+            run1_started.set()
+            release1.wait(10)
+            return {"attempt_run": 1}
+        run2_started.set()
+        release2.wait(10)
+        ctx.check()
+        return {"attempt_run": 2}
+
+    registry.register("gated", gated)
+    live_store.add_task(spec("t", "gated"))
+    worker = Worker(
+        live_store, registry, _config("w1", threads=2, lease_ms=30_000, heartbeat_ms=50)
+    )
+    thread = threading.Thread(target=worker.run, daemon=True)
+    thread.start()
+    try:
+        assert run1_started.wait(5)
+        # The operator puts the task back; the worker claims it again while the
+        # first handler is still blocked (and ignoring ctx.check()).
+        live_store.requeue("t")
+        assert run2_started.wait(5)
+        release1.set()
+        wait_for(
+            lambda: worker.stats.fenced_out >= 1, what="the stale completion to be fenced"
+        )
+        time.sleep(0.1)  # let the stale _execute frame run its finally block
+        with worker._state.lock:
+            tracked = "t" in worker._state.inflight
+        assert tracked, "the stale handler removed the live attempt from tracking"
+        release2.set()
+        wait_for(
+            lambda: live_store.get_task("t").state is TaskState.SUCCEEDED,
+            what="attempt 2 to finish",
+        )
+        assert live_store.get_task("t").result == {"attempt_run": 2}
+        assert worker.stats.completed == 1
+        assert live_store.verify() == []
+    finally:
+        release1.set()
+        release2.set()
+        worker.stop()
+        thread.join(timeout=20)

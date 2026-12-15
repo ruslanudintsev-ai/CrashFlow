@@ -152,6 +152,50 @@ def test_invalid_specs_are_rejected():
         TaskSpec(id="a", type="noop", lease_ms=0)
 
 
+@pytest.mark.parametrize("payload", [5, [1, 2], "text", ("a", 1)])
+def test_task_spec_rejects_a_payload_that_is_not_an_object(payload):
+    with pytest.raises(ValueError):
+        TaskSpec(id="a", type="noop", payload=payload)
+
+
+def test_task_spec_rejects_malformed_deps_and_type():
+    with pytest.raises(ValueError):
+        TaskSpec(id="a", type="noop", deps="bc")
+    with pytest.raises(ValueError):
+        TaskSpec(id="a", type="noop", deps=("a", ""))
+    with pytest.raises(ValueError):
+        TaskSpec(id="a", type=5)
+
+
+def test_task_spec_rejects_non_integer_limits():
+    with pytest.raises(ValueError):
+        TaskSpec(id="a", type="noop", max_attempts="3")
+    with pytest.raises(ValueError):
+        TaskSpec(id="a", type="noop", max_reclaims="10")
+    with pytest.raises(ValueError):
+        TaskSpec(id="a", type="noop", lease_ms="500")
+    with pytest.raises(ValueError):
+        TaskSpec(id="a", type="noop", timeout_ms="500")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "[]",
+        '"text"',
+        '{"type": "noop"}',
+        '{"id": "a"}',
+        '{"id": "a", "type": "noop", "payload": [1, 2]}',
+        '{"id": "a", "type": "noop", "deps": "bc"}',
+        '{"id": "a", "type": "noop", "priority": "high"}',
+        "not json",
+    ],
+)
+def test_from_json_reports_a_malformed_spec_as_a_value_error(raw):
+    with pytest.raises(ValueError):
+        TaskSpec.from_json(raw)
+
+
 def test_spec_json_roundtrip():
     original = TaskSpec(
         id="a",

@@ -114,6 +114,35 @@ def test_add_rejects_an_unknown_dependency(tmp_path):
     assert "ghost" in err
 
 
+@pytest.mark.parametrize("payload", ["5", "[1, 2]", '"text"'])
+def test_add_rejects_a_non_object_payload_with_a_clean_error(tmp_path, payload):
+    db = tmp_path / "cf.db"
+    run_cli("init", db=db)
+    _, _, err = run_cli(
+        "add", "--id", "a", "--type", "noop", "--payload", payload, db=db, expect=2
+    )
+    assert err.startswith("error:")
+    assert "Traceback" not in err
+
+
+@pytest.mark.parametrize(
+    "line,needle",
+    [
+        ('{"type": "noop"}', "missing required field 'id'"),
+        ("[]", "JSON object"),
+        ('{"id": "a", "type": "noop", "deps": "bc"}', "deps"),
+    ],
+)
+def test_submit_reports_a_bad_line_with_its_line_number(tmp_path, line, needle):
+    db = tmp_path / "cf.db"
+    run_cli("init", db=db)
+    jsonl = tmp_path / "bad.jsonl"
+    jsonl.write_text(line + "\n", encoding="utf-8")
+    _, _, err = run_cli("submit", "--file", str(jsonl), db=db, expect=2)
+    assert "line 1" in err
+    assert needle in err
+
+
 def test_submit_from_a_jsonl_file(tmp_path):
     db = tmp_path / "cf.db"
     run_cli("init", db=db)

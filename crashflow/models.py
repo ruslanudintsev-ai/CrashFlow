@@ -44,18 +44,33 @@ class TaskSpec:
     def __post_init__(self) -> None:
         if not self.id or not isinstance(self.id, str):
             raise ValueError("task id must be a non-empty string")
-        if not self.type:
-            raise ValueError("task type must be non-empty")
-        if self.max_attempts < 1:
-            raise ValueError("max_attempts must be >= 1")
-        if self.max_reclaims < 0:
-            raise ValueError("max_reclaims must be >= 0")
-        if self.lease_ms is not None and self.lease_ms <= 0:
-            raise ValueError("lease_ms must be > 0")
-        if self.timeout_ms is not None and self.timeout_ms <= 0:
-            raise ValueError("timeout_ms must be > 0")
-        object.__setattr__(self, "deps", tuple(dict.fromkeys(self.deps)))
-        object.__setattr__(self, "payload", dict(self.payload or {}))
+        if not self.type or not isinstance(self.type, str):
+            raise ValueError("task type must be a non-empty string")
+        if not isinstance(self.max_attempts, int) or self.max_attempts < 1:
+            raise ValueError("max_attempts must be an integer >= 1")
+        if not isinstance(self.max_reclaims, int) or self.max_reclaims < 0:
+            raise ValueError("max_reclaims must be an integer >= 0")
+        if self.lease_ms is not None and (
+            not isinstance(self.lease_ms, int) or self.lease_ms <= 0
+        ):
+            raise ValueError("lease_ms must be an integer > 0")
+        if self.timeout_ms is not None and (
+            not isinstance(self.timeout_ms, int) or self.timeout_ms <= 0
+        ):
+            raise ValueError("timeout_ms must be an integer > 0")
+        if isinstance(self.deps, str):
+            raise ValueError("deps must be a sequence of task ids, not a string")
+        try:
+            deps = tuple(dict.fromkeys(self.deps))
+        except TypeError as exc:
+            raise ValueError("deps must be a sequence of task ids") from exc
+        if not all(isinstance(dep, str) and dep for dep in deps):
+            raise ValueError("deps must be non-empty task id strings")
+        payload = self.payload if self.payload is not None else {}
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be a JSON object")
+        object.__setattr__(self, "deps", deps)
+        object.__setattr__(self, "payload", dict(payload))
 
     @property
     def resolved_idempotency_key(self) -> str:
@@ -83,20 +98,40 @@ class TaskSpec:
 
     @classmethod
     def from_json(cls, raw: str) -> TaskSpec:
-        data = json.loads(raw)
-        return cls(
-            id=data["id"],
-            type=data["type"],
-            payload=data.get("payload") or {},
-            deps=tuple(data.get("deps") or ()),
-            priority=int(data.get("priority", 0)),
-            max_attempts=int(data.get("max_attempts", 3)),
-            max_reclaims=int(data.get("max_reclaims", 100)),
-            lease_ms=data.get("lease_ms"),
-            timeout_ms=data.get("timeout_ms"),
-            idempotency_key=data.get("idempotency_key"),
-            delay_ms=int(data.get("delay_ms", 0)),
-        )
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid task JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValueError("a task spec must be a JSON object")
+        try:
+            task_id = data["id"]
+            task_type = data["type"]
+        except KeyError as exc:
+            raise ValueError(
+                f"task spec is missing required field {exc.args[0]!r}"
+            ) from exc
+        deps = data.get("deps")
+        if deps is None:
+            deps = ()
+        elif not isinstance(deps, list):
+            raise ValueError("deps must be a JSON array of task ids")
+        try:
+            return cls(
+                id=task_id,
+                type=task_type,
+                payload=data.get("payload"),
+                deps=tuple(deps),
+                priority=int(data.get("priority", 0)),
+                max_attempts=int(data.get("max_attempts", 3)),
+                max_reclaims=int(data.get("max_reclaims", 100)),
+                lease_ms=data.get("lease_ms"),
+                timeout_ms=data.get("timeout_ms"),
+                idempotency_key=data.get("idempotency_key"),
+                delay_ms=int(data.get("delay_ms", 0)),
+            )
+        except TypeError as exc:
+            raise ValueError(f"invalid task spec: {exc}") from exc
 
 
 @dataclass(frozen=True, slots=True)

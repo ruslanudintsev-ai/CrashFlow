@@ -119,7 +119,7 @@ def cmd_add(args: argparse.Namespace) -> int:
     db, store = _open_store(args)
     try:
         payload = json.loads(args.payload) if args.payload else {}
-        deps = tuple(d for d in (args.deps or "").split(",") if d)
+        deps = tuple(d.strip() for d in (args.deps or "").split(",") if d.strip())
         spec = TaskSpec(
             id=args.id,
             type=args.type,
@@ -148,11 +148,14 @@ def cmd_submit(args: argparse.Namespace) -> int:
             if args.file == "-"
             else Path(args.file).read_text(encoding="utf-8")
         )
-        specs = [
-            TaskSpec.from_json(line)
-            for line in raw.splitlines()
-            if line.strip() and not line.lstrip().startswith("#")
-        ]
+        specs: list[TaskSpec] = []
+        for lineno, line in enumerate(raw.splitlines(), 1):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            try:
+                specs.append(TaskSpec.from_json(line))
+            except ValueError as exc:
+                raise ValueError(f"line {lineno}: {exc}") from exc
         inserted = store.add_tasks(specs)
         print(json.dumps({"submitted": len(specs), "inserted": inserted}))
         return 0
@@ -176,7 +179,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         reap_ms=args.reap_ms,
         poll_ms=args.poll_ms,
         task_timeout_ms=args.task_timeout_ms,
-        types=tuple(args.types.split(",")) if args.types else None,
+        types=(
+            tuple(t.strip() for t in args.types.split(",") if t.strip())
+            if args.types
+            else None
+        ),
         stop_when_idle=args.once,
         duration_ms=args.duration_ms,
         shutdown_grace_ms=args.shutdown_grace_ms,

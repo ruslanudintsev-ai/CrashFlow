@@ -287,9 +287,13 @@ class Worker:
         with self._state.lock:
             self._state.inflight[claim.id] = inflight
 
-    def _untrack(self, task_id: str) -> None:
+    def _untrack(self, task_id: str, inflight: _Inflight) -> None:
+        # A stale handler from an earlier attempt can outlive the task being
+        # re-claimed by this same worker; removing by id alone would drop the
+        # fresh attempt's tracking (and with it its lease renewal).
         with self._state.lock:
-            self._state.inflight.pop(task_id, None)
+            if self._state.inflight.get(task_id) is inflight:
+                self._state.inflight.pop(task_id, None)
 
     def _snapshot(self) -> list[_Inflight]:
         with self._state.lock:
@@ -373,12 +377,29 @@ class Worker:
             # Deliberately no client-side check of the lease here: the write is
             # authoritative, and only it can tell a lost lease from a
             # cancellation, both of which must leave an event behind.
-            if self.store.complete(claim.id, claim.fencing_token, result, worker_id=worker_id):
+            try:
+                completed = self.store.complete(
+                    claim.id, claim.fencing_token, result, worker_id=worker_id
+                )
+            except (TypeError, ValueError, RecursionError) as exc:
+                # The handler returned something json.dumps cannot encode (a
+                # circular structure, unsortable key types, ...). Retrying the
+                # handler is the normal retry policy; what must not happen is
+                # leaving the task running until the reclaim budget runs out.
+                self.stats.failed += 1
+                self.store.fail(
+                    claim.id,
+                    claim.fencing_token,
+                    f"result is not JSON-serialisable: {exc}",
+                    worker_id=worker_id,
+                )
+                return
+            if completed:
                 self.stats.completed += 1
             else:
                 self.stats.fenced_out += 1
         finally:
-            self._untrack(claim.id)
+            self._untrack(claim.id, inflight)
 
     # ----------------------------------------------------------------- heartbeat
 
