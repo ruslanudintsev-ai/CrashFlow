@@ -22,9 +22,11 @@ package. The examples below use fake data only.
 | Task states and status API | Verification of page/effect state |
 | Execution event log | Privacy of page content and secrets |
 
-CrashFlow guarantees a task is executed to a terminal state as a *task*, even
-under arbitrary process kills. It does **not** guarantee exactly-once execution
-of an arbitrary external action. See §7.
+CrashFlow durably records task transitions and makes interrupted work retryable
+when policy allows; a task may execute more than once. `unknown` and
+`awaiting_approval` are nonterminal states, so they can remain parked until an
+operator or reconciliation process acts. It does **not** guarantee exactly-once
+execution of an arbitrary external action. See §7.
 
 ---
 
@@ -284,6 +286,13 @@ the confirmed checkpoint in place so the retry verifies instead of reposting.
 A real child-process test (`crash_after_end`) kills the process immediately
 after this write and asserts exactly one publication.
 
+This is different from ordinary retry with a cooperative idempotent receiver.
+For that path, CrashFlow may retry or reclaim a task and present the same stable
+idempotency key; the receiver must deduplicate the request and return its stored
+result. For an action protected by an open uncertain-effect marker, CrashFlow
+does not automatically retry, even if the task has attempts remaining. The
+marker means the effect may already have happened and must be reconciled first.
+
 While a marker is open, CrashFlow will not retry the task:
 
 | Event while marker is open | Result |
@@ -295,7 +304,20 @@ While a marker is open, CrashFlow will not retry the task:
 | task is cancelled | `cancelled` (operator's explicit intent), markers cleared |
 
 An `unknown` task is never claimed by any worker, regardless of time. Its
-markers stay in place until an operator resolves it:
+markers stay in place until an operator or application-specific reconciliation
+code checks the external system and resolves it. The verifier should confirm
+the exact action and target using the marker details, task payload/checkpoint,
+and authoritative external state; CrashFlow cannot perform that check itself.
+For example, when recovering a draft creation, look it up by a preassigned
+stable draft ID if the service supports one, or consult an authoritative record
+for the exact account, destination, and content identifier. A missing match in
+a UI search is not proof that the draft is absent: the view may be delayed,
+filtered, or incomplete.
+Resolve `succeeded` if the effect is present, `failed` if the outcome is known
+to have failed and should not be retried, and `retry` only after verifying the
+effect is absent or otherwise establishing that a repeat is safe. A retry
+resolution authorizes execution; it does not itself verify absence or prevent
+a duplicate. Example:
 
 ```python
 store.resolve_unknown("post-42", outcome="succeeded", result={"published": True},
@@ -306,7 +328,9 @@ store.resolve_unknown("post-42", outcome="retry", reason="verified absent, safe 
 
 * `succeeded` → `succeeded`, dependents unblocked, markers/checkpoint cleared.
 * `failed` → `failed` with `reason`, dependents blocked, markers/checkpoint cleared.
-* `retry` → `pending`, markers deleted, checkpoint kept, claimable immediately.
+* `retry` → `pending`, markers deleted, checkpoint kept, claimable immediately;
+  the handler must still verify its checkpoint/external state before repeating
+  a non-idempotent action.
 
 Only an `unknown` task can be resolved (otherwise `InvalidTask`); an unknown
 outcome must be `succeeded`, `failed` or `retry` (otherwise `ValueError`).

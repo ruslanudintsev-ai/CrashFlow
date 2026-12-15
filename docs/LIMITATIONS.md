@@ -33,14 +33,28 @@ provide all of the following:
 | R2 | **Atomicity of effect and key.** The effect and the record of the key are committed in one transaction (or the key is durably recorded *before* the effect). | If the effect can commit without the key being recorded, a retry re-applies it. |
 | R3 | **Durability of the key.** The key survives a restart of the receiver. | Otherwise a retry after a receiver restart re-applies. |
 | R4 | **Monotonic fencing.** The receiver rejects a request whose fencing token is lower than the highest it has already accepted for that key. | A stale worker that was paused past its lease must not be able to re-issue an operation a newer worker already performed. |
-| R5 | **A response that is safe to lose.** The receiver must tolerate the caller disappearing at any point, including between committing and responding. | CrashFlow treats a lost response as "unknown" and retries. |
+| R5 | **A response that is safe to lose.** The receiver must tolerate the caller disappearing at any point, including between committing and responding. | A retry may repeat the request after a lost response; the receiver must return the stored result without applying the effect again. |
 
-If the receiver satisfies R1–R5, the combination is effectively-once in
-practice. If it does not — for example a plain `POST /charge` with no
-idempotency support — then a crash between "effect applied" and "result stored"
-**will** produce a duplicate effect, and no amount of work on the engine side
-can prevent it. That is a fundamental limit of distributed systems, not a gap
-in this implementation.
+If the receiver satisfies R1–R5, ordinary retry and lease-recovery paths can
+repeat the request with the same key and achieve effectively-once effects in
+practice. This is the cooperative-receiver path: a retry is safe because the
+receiver deduplicates it. If the receiver does not satisfy these requirements
+— for example a plain `POST /charge` with no idempotency support — a retry after
+an ambiguous failure **can** produce a duplicate effect if the original request
+already took effect. A crash by itself does not mean the effect was applied;
+the risk is that CrashFlow cannot infer the remote outcome and an ordinary retry
+may repeat a request that did take effect. This is a fundamental limit of
+distributed systems, not a gap in this implementation.
+
+This path is separate from the agent integration's **open uncertain-effect
+marker**. When a handler brackets a non-idempotent action with a marker and
+loses control before closing it, CrashFlow parks the task in `unknown` and does
+not automatically retry it. An operator or application-specific reconciliation
+code must inspect the external system and resolve the task. A `retry` resolution
+is safe only after that verifier establishes that the effect did not happen (or
+that repeating it is independently safe); if the effect did happen, resolve it
+as `succeeded`. A marker is an explicit request for reconciliation, not an
+idempotency mechanism.
 
 The bundled simulator (`crashflow/external.py`) implements R1–R5 and can inject
 a failure in exactly that window, including killing the calling process with
@@ -49,8 +63,11 @@ this to check that no confirmed operation is applied twice.
 
 ### What CrashFlow guarantees on its own side
 
-* A task is never lost: it stays in the database until it reaches a terminal
-  state, and a crash returns it to `pending` rather than dropping it.
+* A task is never silently dropped: it stays in the database. Interrupted work
+  is made retryable when policy permits; an open uncertain-effect marker parks
+  it in `unknown`, and an approval request parks it in `awaiting_approval`.
+  These are nonterminal states and can wait indefinitely for operator or
+  reconciliation action. Retry limits can also end in `failed`.
 * A task never runs with an unmet dependency (checked by `verify()`).
 * A stale worker can never write task state: every write is fenced by token.
 * A hung handler cannot wedge a worker forever: the heartbeat thread enforces
@@ -131,11 +148,16 @@ These apply when CrashFlow drives an external agent such as a browser agent
 on systems CrashFlow does not control.
 
 * **`unknown` is parked, not solved.** When an external action was in flight
-  and the worker died, timed out, released, or the handler raised, the task is
-  moved to `unknown` and no worker claims it again. CrashFlow cannot determine
-  whether the action happened; a human or reconciliation code must inspect the
-  external system and call `resolve_unknown` with `succeeded`, `failed` or
-  `retry`. Until then the task and its dependents wait.
+  with an open uncertain-effect marker and the worker died, timed out, released,
+  or the handler raised, the task is moved to `unknown` and no worker claims it
+  again. CrashFlow cannot determine whether the action happened; an operator or
+  application-specific reconciliation code must inspect the external system
+  and call `resolve_unknown` with `succeeded`, `failed` or `retry`. The verifier
+  should resolve `succeeded` if the effect is present, and should choose `retry`
+  only when absence (or independent repeat-safety) is established. Until then
+  the task and its dependents wait. Tasks using a cooperative idempotent
+  receiver instead follow normal retry/recovery: they can safely repeat the
+  same keyed request without entering `unknown`.
 * **Fencing is not stopping.** A fencing token prevents a stale worker from
   writing task state; it does not stop, recall or undo an external action that
   was already sent. Force-killing an isolated handler child stops the local
@@ -209,13 +231,15 @@ on systems CrashFlow does not control.
 
 ## 7. Summary of the honest claim
 
-> CrashFlow executes every submitted task to a terminal state exactly once
-> *as a task*, even under arbitrary process kills, and never re-applies a
-> confirmed external operation **provided the receiver honours R1–R5 above**.
-> Without those receiver guarantees, external effects are at-least-once, and
-> duplicates are possible in the window between committing an effect and
-> recording its result. For non-idempotent actions CrashFlow parks the task in
-> `unknown` instead of retrying blindly, and leaves reconciliation to an
-> operator. Closing a marker with `end_uncertain_effect(effect, confirmed_state)`
-> records the confirmation atomically with the close, and approval decisions
-> bind to the exact action and canonical request details.
+> CrashFlow durably records task transitions, but task execution is retryable
+> and may run more than once. `succeeded`, `failed`, `cancelled`, and `blocked`
+> are terminal states; `unknown` and `awaiting_approval` are nonterminal and
+> require reconciliation or an approval decision to proceed. With a cooperative
+> idempotent receiver that honours R1–R5 above, retries can safely repeat the
+> same keyed request. Without those receiver guarantees, an ambiguous outcome
+> followed by a retry can duplicate an effect that already happened. For a
+> non-idempotent action recorded by an open uncertain-effect marker, CrashFlow
+> parks the task in `unknown` instead of retrying automatically. Closing a
+> marker with `end_uncertain_effect(effect, confirmed_state)` records the
+> confirmation atomically with the close, and approval decisions bind to the
+> exact action and canonical request details.
