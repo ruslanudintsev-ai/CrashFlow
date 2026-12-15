@@ -29,7 +29,7 @@ First public alpha release.
 
 ### Quality
 
-- 296 automated tests including real-process crash tests and a scaled chaos run.
+- 298 automated tests including real-process crash tests and a scaled chaos run.
 - `bench/loadtest.py`: 10 000 tasks on 16 worker processes with random hard
   kills, lease expiry, duplicate submissions, lock injection and external
   faults, 13 audit checks.
@@ -39,7 +39,7 @@ First public alpha release.
   rendered from the real event log.
 - `scripts/render_demo_gif.py`: records a real run of `scripts/demo.py` and
   renders the animated crash-recovery GIF embedded in the README.
-- Independent adversarial audit D1–D25 recorded in
+- Independent adversarial audit D1–D27 recorded in
   [`docs/DEFECTS.md`](docs/DEFECTS.md), each defect pinned by a regression test.
 
 [0.1.0-alpha]: https://github.com/ruslanudintsev-ai/crashflow/releases/tag/v0.1.0-alpha

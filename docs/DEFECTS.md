@@ -335,6 +335,44 @@ without creating anything. Real stores are opened with `create=False`.
 Pinned by `tests/test_cli.py::test_verify_does_not_create_a_missing_task_store`
 and `::test_verify_does_not_create_a_missing_external_store`.
 
+### D26 — A stale heartbeat verdict aborted the fresh attempt of a re-claimed task *(found by a CI flake)*
+
+`Worker._heartbeat_once()` marked a lost lease by looking the task up in
+`inflight` *after* the database call returned. If the task was requeued and
+re-claimed by the same worker while that heartbeat was in flight, the lookup
+found the fresh attempt and marked its lease lost. The new handler then failed
+`ctx.check()` with `LeaseLost`, returned without writing anything, and the task
+sat `running` until its lease expired. The mirrored `cancelled` loop had the
+same defect and could acknowledge cancellation against the fresh token.
+
+The verdict is now applied to the `_Inflight` objects that were actually in the
+heartbeat snapshot, matched by task id, never to whatever is tracked under that
+id afterwards.
+
+Pinned by `tests/test_worker.py::test_a_stale_heartbeat_cannot_abort_the_next_attempt`,
+which holds the heartbeat inside `store.heartbeat()` while the task is requeued
+and re-claimed, then lets the stale verdict land.
+
+### D27 — The executor queue carried task ids, so a queued attempt could be replaced by a newer claim *(found while auditing D26)*
+
+The executor queue held `claim.id` and `_executor_loop()` resolved the current
+`_Inflight` from the tracking map when it dequeued. When a task was requeued
+while earlier handlers were still running, overwriting `inflight[id]` kept the
+map small enough for the claim loop to consider a slot free even though both
+executors were busy. Two claims of the same task could therefore wait in the
+queue behind them; when they ran, both resolved to the newest `_Inflight` — the
+newer attempt executed twice and the older queued attempt never executed at
+all.
+
+`_track()` now returns the `_Inflight` it stores, and the queue carries that
+object; `_executor_loop()` executes exactly what was queued, and `run_once()`
+executes the object it just tracked. Each claimed attempt runs once with its
+own lease state.
+
+Pinned by `tests/test_worker.py::test_each_claimed_attempt_is_executed_once_across_requeues`,
+which blocks both executors, requeues the task twice more so two attempts sit
+in the queue, and asserts all four claim tokens execute exactly once.
+
 ---
 
 ## 2. CLI, CI and harness defects

@@ -194,8 +194,7 @@ class Worker:
         processed = 0
         for claim in claims:
             self.stats.claimed += 1
-            self._track(claim)
-            self._execute(self._state.inflight[claim.id])
+            self._execute(self._track(claim))
             processed += 1
         return processed
 
@@ -272,10 +271,9 @@ class Worker:
             idle_wait = self.config.poll_ms
             for claim in claims:
                 self.stats.claimed += 1
-                self._track(claim)
-                self._queue.put(claim.id)
+                self._queue.put(self._track(claim))
 
-    def _track(self, claim: ClaimedTask) -> None:
+    def _track(self, claim: ClaimedTask) -> _Inflight:
         inflight = _Inflight(
             claim=claim,
             lease=LeaseState(claim.id, claim.fencing_token),
@@ -286,6 +284,7 @@ class Worker:
         )
         with self._state.lock:
             self._state.inflight[claim.id] = inflight
+        return inflight
 
     def _untrack(self, task_id: str, inflight: _Inflight) -> None:
         # A stale handler from an earlier attempt can outlive the task being
@@ -307,11 +306,9 @@ class Worker:
             if item is _SENTINEL:
                 return
             try:
-                inflight = self._state.inflight.get(item)
-                if inflight is not None:
-                    self._execute(inflight)
+                self._execute(item)
             except Exception:  # pragma: no cover - defensive
-                log.exception("executor failed for %s", item)
+                log.exception("executor failed for %s", item.claim.id)
 
     def _execute(self, inflight: _Inflight) -> None:
         claim = inflight.claim
@@ -418,11 +415,20 @@ class Worker:
             return
         leases = [(item.claim.id, item.claim.fencing_token) for item in items]
         result = self.store.heartbeat(self.config.worker_id, leases)
+        # Mark the snapshot's own lease objects, not whatever is tracked by id
+        # now: the task may have been requeued and re-claimed by this worker
+        # while the heartbeat was in flight, and the stale token's verdict must
+        # not abort the fresh attempt.
+        by_id = {item.claim.id: item for item in items}
         for task_id in result.lost:
             self.stats.lease_lost += 1
-            self._mark_lost(task_id)
+            item = by_id.get(task_id)
+            if item is not None:
+                item.lease.mark_lost()
         for task_id in result.cancelled:
-            self._mark_cancelled(task_id)
+            item = by_id.get(task_id)
+            if item is not None:
+                item.lease.mark_cancel_requested()
 
         now = time.monotonic()
         for item in items:
@@ -442,18 +448,6 @@ class Worker:
             )
             item.lease.mark_lost()
             self.stats.timeouts += 1
-
-    def _mark_lost(self, task_id: str) -> None:
-        with self._state.lock:
-            inflight = self._state.inflight.get(task_id)
-        if inflight is not None:
-            inflight.lease.mark_lost()
-
-    def _mark_cancelled(self, task_id: str) -> None:
-        with self._state.lock:
-            inflight = self._state.inflight.get(task_id)
-        if inflight is not None:
-            inflight.lease.mark_cancel_requested()
 
     # -------------------------------------------------------------------- reaper
 

@@ -710,3 +710,141 @@ def test_a_stale_handler_cannot_untrack_the_next_attempt(live_store, registry):
         release2.set()
         worker.stop()
         thread.join(timeout=20)
+
+
+def test_a_stale_heartbeat_cannot_abort_the_next_attempt(live_store, registry, monkeypatch):
+    """A heartbeat in flight for the old token must not mark the new lease lost.
+
+    The task is requeued and re-claimed while the first heartbeat is held inside
+    the database call, so its ``lost`` verdict refers to the superseded token.
+    """
+    run1_started = threading.Event()
+    run2_started = threading.Event()
+    release1 = threading.Event()
+    release2 = threading.Event()
+    hb_entered = threading.Event()
+    hb_proceed = threading.Event()
+    real_heartbeat = live_store.heartbeat
+    calls: list[list[tuple[str, int]]] = []
+
+    def gated_heartbeat(worker_id, leases):
+        calls.append(list(leases))
+        if len(calls) == 1:
+            hb_entered.set()
+            hb_proceed.wait(10)
+        return real_heartbeat(worker_id, leases)
+
+    def gated(ctx: ExecutionContext):
+        if ctx.runs == 1:
+            run1_started.set()
+            release1.wait(10)
+            return {"attempt_run": 1}
+        run2_started.set()
+        release2.wait(10)
+        ctx.check()
+        return {"attempt_run": 2}
+
+    registry.register("gated", gated)
+    live_store.add_task(spec("t", "gated"))
+    monkeypatch.setattr(live_store, "heartbeat", gated_heartbeat)
+    worker = Worker(
+        live_store,
+        registry,
+        _config("w1", threads=2, lease_ms=30_000, heartbeat_ms=10**9),
+    )
+    thread = threading.Thread(target=worker.run, daemon=True)
+    thread.start()
+    hb_thread = None
+    try:
+        assert run1_started.wait(5)
+        hb_thread = threading.Thread(target=worker._heartbeat_once, daemon=True)
+        hb_thread.start()
+        assert hb_entered.wait(5)
+        live_store.requeue("t")
+        assert run2_started.wait(5)
+        release1.set()
+        hb_proceed.set()
+        hb_thread.join(timeout=10)
+        assert not hb_thread.is_alive()
+        assert worker.stats.lease_lost == 1
+        release2.set()
+        wait_for(
+            lambda: live_store.get_task("t").state is TaskState.SUCCEEDED,
+            what="attempt 2 to finish after the stale heartbeat verdict",
+        )
+        assert live_store.get_task("t").result == {"attempt_run": 2}
+        assert live_store.verify() == []
+    finally:
+        release1.set()
+        release2.set()
+        hb_proceed.set()
+        worker.stop()
+        thread.join(timeout=20)
+        if hb_thread is not None:
+            hb_thread.join(timeout=10)
+
+
+def test_each_claimed_attempt_is_executed_once_across_requeues(live_store, registry):
+    calls: list[int] = []
+    gates: dict[int, threading.Event] = {}
+    lock = threading.Lock()
+
+    def recording_execute(inflight):
+        token = inflight.claim.fencing_token
+        with lock:
+            calls.append(token)
+            event = gates.setdefault(token, threading.Event())
+        event.wait(10)
+
+    def release(token: int) -> None:
+        with lock:
+            gates.setdefault(token, threading.Event()).set()
+
+    def token_snapshot() -> list[int]:
+        with lock:
+            return list(calls)
+
+    def current_token() -> int:
+        with worker._state.lock:
+            item = worker._state.inflight.get("t")
+        return item.claim.fencing_token if item is not None else 0
+
+    live_store.add_task(spec("t", "noop"))
+    worker = Worker(live_store, registry, _config("w1", threads=2, lease_ms=30_000))
+    worker._execute = recording_execute
+    thread = threading.Thread(target=worker.run, daemon=True)
+    thread.start()
+    try:
+        tokens: list[int] = []
+        for expected_runs in (1, 2, 3, 4):
+            if expected_runs > 1:
+                live_store.requeue("t")
+            wait_for(
+                lambda n=expected_runs: live_store.get_task("t").runs == n
+                and current_token() not in tokens,
+                what=f"claim {expected_runs} to be tracked",
+            )
+            tokens.append(current_token())
+            if expected_runs <= 2:
+                wait_for(
+                    lambda n=expected_runs: len(token_snapshot()) >= n,
+                    what=f"claim {expected_runs} to start executing",
+                )
+        # Both executors are blocked by claims 1 and 2; overwriting the tracking
+        # entry made room on paper, so claims 3 and 4 were queued behind them.
+        assert token_snapshot() == tokens[:2]
+        release(tokens[0])
+        wait_for(lambda: len(token_snapshot()) >= 3, what="claim 3 to be executed")
+        assert token_snapshot()[2] == tokens[2], "a queued attempt was replaced by a newer claim"
+        release(tokens[1])
+        wait_for(lambda: len(token_snapshot()) >= 4, what="claim 4 to be executed")
+        release(tokens[2])
+        release(tokens[3])
+        assert sorted(token_snapshot()) == sorted(tokens)
+        assert len(set(token_snapshot())) == 4
+    finally:
+        with lock:
+            for event in gates.values():
+                event.set()
+        worker.stop()
+        thread.join(timeout=20)
