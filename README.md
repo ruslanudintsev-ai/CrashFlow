@@ -59,7 +59,12 @@ python scripts/demo.py
 
 The script runs a real 5-task DAG on a real worker process, hard-kills that
 process mid-task, and shows a second worker reap the expired lease and finish
-the job. Below is the timeline rendered from the event log of an actual run
+the job. Below is the animation rendered by `python scripts/render_demo_gif.py`
+(requires Pillow; it records a fresh real run of `scripts/demo.py`):
+
+![CrashFlow crash recovery animation](docs/demo.gif)
+
+And the static timeline from the event log of an actual run
 (`python scripts/demo.py --svg docs/demo.svg`):
 
 ![CrashFlow crash recovery timeline](docs/demo.svg)
@@ -185,8 +190,10 @@ docs/ARCHITECTURE.md
 docs/DEFECTS.md     defects found and fixed during development
 docs/LIMITATIONS.md honest limitations and required receiver-side guarantees
 docs/demo.svg       crash-recovery timeline rendered by scripts/demo.py
+docs/demo.gif       animated crash-recovery demo rendered by scripts/render_demo_gif.py
 scripts/repro.sh    one-command reproduction
 scripts/demo.py     live crash-recovery demonstration
+scripts/render_demo_gif.py  records a live run and renders the animated GIF
 CHANGELOG.md        release notes
 LICENSE             MIT
 .github/workflows/  CI
