@@ -75,6 +75,32 @@ The `0.2.0-alpha` audit hardened four edges of the same contract:
 
 ## 3. Public API
 
+### Smoke-test the installed wheel
+
+The package CI job builds the wheel, installs it into a fresh virtual
+environment, and runs `scripts/wheel_agent_smoke.py` from a temporary working
+directory. The check confirms Python imports CrashFlow from the installed
+wheel, then exercises a local handler that saves a checkpoint, marks a
+non-idempotent action uncertain, reports an unknown outcome, and resolves it
+after simulated verification. It uses only temporary SQLite data and makes no
+network calls.
+
+To reproduce the check from a source checkout on Python 3.12:
+
+```sh
+python -m pip install build
+python -m build --wheel --outdir dist
+python -m venv /tmp/crashflow-wheel-venv
+/tmp/crashflow-wheel-venv/bin/pip install dist/*.whl
+mkdir -p /tmp/crashflow-wheel-smoke
+cd /tmp/crashflow-wheel-smoke
+/tmp/crashflow-wheel-venv/bin/python /path/to/CrashFlow/scripts/wheel_agent_smoke.py
+```
+
+The smoke script must be invoked using the virtual environment's Python and
+from outside the checkout; this prevents a successful source-tree import from
+masking missing wheel contents.
+
 Import everything from the package root:
 
 ```python
