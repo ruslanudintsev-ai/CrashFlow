@@ -104,6 +104,8 @@ jobs:
           /tmp/wheel-venv/bin/crashflow add --id b --type noop --deps a
           /tmp/wheel-venv/bin/crashflow run --once
           /tmp/wheel-venv/bin/crashflow verify
+          cd /tmp/wheel-smoke
+          /tmp/wheel-venv/bin/python "$GITHUB_WORKSPACE/scripts/wheel_agent_smoke.py"
 
       - name: Smoke-test the sdist in a clean virtualenv
         run: |
