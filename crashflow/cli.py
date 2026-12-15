@@ -282,11 +282,22 @@ def cmd_requeue(args: argparse.Namespace) -> int:
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
-    db, store = _open_store(args)
-    try:
-        problems = store.verify()
-        report: dict[str, object] = {"task_store_problems": problems}
-        if args.external:
+    problems: list[dict[str, object]] = []
+    report: dict[str, object] = {}
+    if Path(args.db).exists():
+        db, store = _open_store(args, create=False)
+        try:
+            problems.extend(store.verify())
+        finally:
+            db.close()
+    else:
+        # Verifying a mistyped path must not create an empty store and pass.
+        problems.append({"kind": "task_db_missing", "path": str(args.db)})
+    report["task_store_problems"] = problems
+    if args.external:
+        if not Path(args.external).exists():
+            problems.append({"kind": "external_db_missing", "path": str(args.external)})
+        else:
             service = ExternalService(args.external)
             try:
                 audit = service.audit()
@@ -299,12 +310,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
                 or audit["missing_effects"]
                 or audit["orphan_effects"]
             ):
-                problems = problems + [{"kind": "external_audit_failed"}]
-        report["ok"] = not problems
-        _print(report, as_json=True)
-        return 0 if not problems else 1
-    finally:
-        db.close()
+                problems.append({"kind": "external_audit_failed"})
+    report["ok"] = not problems
+    _print(report, as_json=True)
+    return 0 if not problems else 1
 
 
 def cmd_wait(args: argparse.Namespace) -> int:

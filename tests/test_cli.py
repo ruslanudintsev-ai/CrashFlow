@@ -357,6 +357,29 @@ def test_verify_exits_non_zero_on_a_broken_invariant(tmp_path):
     assert "pending_deps_drift" in kinds
 
 
+def test_verify_does_not_create_a_missing_task_store(tmp_path):
+    db = tmp_path / "typo.db"
+    _, out, _ = run_cli("verify", db=db, expect=1)
+    report = json.loads(out)
+    assert report["ok"] is False
+    assert {p["kind"] for p in report["task_store_problems"]} == {"task_db_missing"}
+    assert not db.exists()
+
+
+def test_verify_does_not_create_a_missing_external_store(tmp_path):
+    db = tmp_path / "cf.db"
+    external = tmp_path / "typo-external.db"
+    run_cli("init", db=db)
+    run_cli("add", "--id", "a", "--type", "noop", db=db)
+    _, out, _ = run_cli("verify", "--external", str(external), db=db, expect=1)
+    report = json.loads(out)
+    assert report["ok"] is False
+    assert report["task_store_problems"] == [
+        {"kind": "external_db_missing", "path": str(external)}
+    ]
+    assert not external.exists()
+
+
 def test_wait_returns_when_the_graph_is_idle(tmp_path):
     db = tmp_path / "cf.db"
     run_cli("init", db=db)

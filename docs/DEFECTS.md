@@ -318,6 +318,23 @@ that had already been replaced.
 
 Pinned by `tests/test_worker.py::test_a_stale_handler_cannot_untrack_the_next_attempt`.
 
+### D25 — `verify` created missing databases and reported `ok: true`
+
+`crashflow verify --db typo.db` opened the task store through `_open_store()`,
+which initialises the schema when the file is absent: a mistyped path produced a
+brand-new empty database and the command exited 0 with
+`"task_store_problems": []`, `"ok": true`. The same happened with
+`--external` pointing at a path that did not exist: `ExternalService` created an
+empty simulator database and its audit was clean. A verification command that
+answers "clean" about a store it just invented is worse than no verification.
+
+`cmd_verify()` now checks for both files up front and reports
+`task_db_missing` / `external_db_missing` as problems (`ok: false`, exit 1)
+without creating anything. Real stores are opened with `create=False`.
+
+Pinned by `tests/test_cli.py::test_verify_does_not_create_a_missing_task_store`
+and `::test_verify_does_not_create_a_missing_external_store`.
+
 ---
 
 ## 2. CLI, CI and harness defects
