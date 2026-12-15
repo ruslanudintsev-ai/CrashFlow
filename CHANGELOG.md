@@ -37,6 +37,8 @@ First public alpha release.
   load job.
 - `scripts/demo.py`: live crash-recovery demonstration, with an SVG timeline
   rendered from the real event log.
+- `scripts/render_demo_gif.py`: records a real run of `scripts/demo.py` and
+  renders the animated crash-recovery GIF embedded in the README.
 - Independent adversarial audit D1–D25 recorded in
   [`docs/DEFECTS.md`](docs/DEFECTS.md), each defect pinned by a regression test.
 
