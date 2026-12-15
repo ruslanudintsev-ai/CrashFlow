@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,14 +8,36 @@ version = "0.1.0-alpha"
 description = "Crash-safe DAG task execution engine with leases, fencing tokens and idempotent external effects"
 readme = "README.md"
 requires-python = ">=3.12"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Ruslan Udintsev" }]
+keywords = [
+  "task-queue",
+  "workflow-engine",
+  "dag",
+  "sqlite",
+  "fault-tolerance",
+  "crash-recovery",
+  "fencing-tokens",
+]
 classifiers = [
-    "License :: OSI Approved :: MIT License",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+  "Topic :: System :: Distributed Computing",
 ]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/ruslanudintsev-ai/CrashFlow"
+Repository = "https://github.com/ruslanudintsev-ai/CrashFlow"
+Issues = "https://github.com/ruslanudintsev-ai/CrashFlow/issues"
+Changelog = "https://github.com/ruslanudintsev-ai/CrashFlow/blob/main/CHANGELOG.md"
+Documentation = "https://github.com/ruslanudintsev-ai/CrashFlow/blob/main/docs/ARCHITECTURE.md"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "ruff>=0.6"]

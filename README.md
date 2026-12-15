@@ -124,7 +124,7 @@ python -m pytest --durations=10
 | `test_crash_recovery.py` | real subprocesses killed hard; `crash_before_apply` / `crash_after_apply` |
 | `test_load.py` | a scaled-down chaos run inside the suite |
 | `test_demo.py` | the live demo: real kill, lease expiry, recovery, SVG timeline |
-| `test_ci_config.py` | the workflow file itself: every job that runs pytest installs it |
+| `test_ci_config.py` | the workflow files themselves: pytest jobs install the dev extra, package smoke tests, Trusted Publishing without stored tokens |
 
 ---
 
@@ -154,7 +154,7 @@ All 13 audit checks pass (`ok: true`): `no_lost_tasks`, `all_tasks_terminal`,
 `lock_injection_happened` — the last two fail the run if the chaos could not be
 injected at all, so a pass is not vacuous.
 
-The test suite is **298 tests**, all passing (`python -m pytest`, ≈ 150 s).
+The test suite is **301 tests**, all passing (`python -m pytest`, ≈ 150 s).
 The same chaos harness runs on every push in GitHub Actions on
 `ubuntu-latest`; its report is uploaded as the `loadtest-report` artifact.
 
@@ -195,8 +195,9 @@ scripts/repro.sh    one-command reproduction
 scripts/demo.py     live crash-recovery demonstration
 scripts/render_demo_gif.py  records a live run and renders the animated GIF
 CHANGELOG.md        release notes
+docs/RELEASING.md   versioning and PyPI Trusted Publishing setup
 LICENSE             MIT
-.github/workflows/  CI
+.github/workflows/  CI (tests, chaos load, package smoke test) and PyPI publish
 ```
 
 ---
@@ -211,6 +212,8 @@ LICENSE             MIT
   contract required for effectively-once external effects, and what has not been
   tested.
 * [Changelog](CHANGELOG.md) — release history.
+* [Releasing](docs/RELEASING.md) — versioning, Trusted Publishing setup and the
+  release checklist.
 
 ---
 

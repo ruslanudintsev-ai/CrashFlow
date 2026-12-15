@@ -29,12 +29,16 @@ First public alpha release.
 
 ### Quality
 
-- 298 automated tests including real-process crash tests and a scaled chaos run.
+- 301 automated tests including real-process crash tests and a scaled chaos run.
 - `bench/loadtest.py`: 10 000 tasks on 16 worker processes with random hard
   kills, lease expiry, duplicate submissions, lock injection and external
   faults, 13 audit checks.
 - GitHub Actions matrix (Linux/macOS/Windows, Python 3.12/3.13) plus a chaos
-  load job.
+  load job and a `package` job that builds the sdist and wheel and smoke-tests
+  both in clean virtualenvs.
+- `.github/workflows/publish.yml`: PyPI Trusted Publishing (OIDC, no stored
+  token) on release, with a tag/version consistency check; setup in
+  [`docs/RELEASING.md`](docs/RELEASING.md).
 - `scripts/demo.py`: live crash-recovery demonstration, with an SVG timeline
   rendered from the real event log.
 - `scripts/render_demo_gif.py`: records a real run of `scripts/demo.py` and
