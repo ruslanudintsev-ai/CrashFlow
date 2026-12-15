@@ -451,3 +451,8 @@ a wrong test is as dangerous as a wrong implementation.
 * Two tests referenced a dependency that had not been submitted, and one forced
   a `ran_with_unmet_dependency` violation that the engine correctly prevented;
   both now set up the violation explicitly.
+* `test_worker_aborts_a_handler_when_the_heartbeat_reports_lease_loss` flaked
+  once on the macOS CI runner: with `heartbeat_ms=400` and a 350 ms sleep, a
+  slow claim pushed the first heartbeat into the sleep window and renewed the
+  lease before the test tried to reclaim it. The heartbeat now waits 2 s, so the
+  150 ms lease lapses with a wide margin.

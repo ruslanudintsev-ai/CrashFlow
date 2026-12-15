@@ -297,13 +297,15 @@ def test_worker_aborts_a_handler_when_the_heartbeat_reports_lease_loss(live_stor
     worker = Worker(
         live_store,
         registry,
-        _config("w1", lease_ms=150, heartbeat_ms=400, duration_ms=8_000),
+        _config("w1", lease_ms=150, heartbeat_ms=2_000, duration_ms=8_000),
     )
     thread = threading.Thread(target=worker.run, daemon=True)
     thread.start()
     assert started.wait(5)
 
-    # The first heartbeat is not due for 400 ms, so the 150 ms lease lapses.
+    # The first heartbeat is not due for 2 s, so the 150 ms lease lapses with a
+    # wide margin before it; an earlier 400 ms budget lost this race on a slow
+    # macOS runner because the heartbeat thread starts before the claim.
     time.sleep(0.35)
     assert live_store.reclaim_expired() == 1
     claim = live_store.claim("w2")[0]
