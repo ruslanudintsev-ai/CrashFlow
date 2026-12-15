@@ -6,7 +6,9 @@ the CLI and storage schema between minor versions.
 
 ## [0.1.0-alpha] - 2026-12-15
 
-First public alpha release.
+First public alpha release. Published to PyPI as
+[`0.1.0a0`](https://pypi.org/project/crashflow/0.1.0a0/) (PEP 440 normalises
+`0.1.0-alpha`); install with `python -m pip install crashflow==0.1.0a0`.
 
 ### Engine
 

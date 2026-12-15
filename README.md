@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/ruslanudintsev-ai/CrashFlow/actions/workflows/ci.yml/badge.svg)](https://github.com/ruslanudintsev-ai/CrashFlow/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/ruslanudintsev-ai/CrashFlow?include_prereleases&label=release)](https://github.com/ruslanudintsev-ai/CrashFlow/releases)
+[![PyPI](https://img.shields.io/pypi/v/crashflow?include_prereleases&label=PyPI)](https://pypi.org/project/crashflow/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A fault-tolerant engine for executing graphs of dependent tasks on a pool of
@@ -28,7 +29,7 @@ independent worker processes, with automatic recovery when any of them dies.
 ## Quick start
 
 ```bash
-python -m pip install -e .          # or just run from the repo root
+python -m pip install crashflow==0.1.0a0   # or: pip install -e . from a clone
 
 python -m crashflow init
 python -m crashflow add --id a --type compute --payload '{"iterations": 5000}'
