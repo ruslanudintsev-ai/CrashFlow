@@ -58,6 +58,13 @@ for tasks whose upstream failed terminally. `pending` covers both "waiting for
 dependencies" and "waiting for a retry backoff"; the distinction is
 `pending_deps > 0` versus `next_run_at > now`.
 
+The invariant tying `pending` and `blocked` together: a task is `pending` only if
+every dependency of it can still succeed (is pending, running or succeeded). If
+a dependency is already dead (`failed`, `cancelled` or `blocked`) — whether at
+submission, after `add_dependency`, or after `requeue` — the task is `blocked`
+with an explanatory `error` and never enters the queue as an unclaimable
+`pending` row.
+
 Two details worth calling out:
 
 * **`pending_deps` is denormalised.** It is decremented in the same transaction
@@ -192,6 +199,7 @@ is claimable only when `pending_deps = 0`.
 * `running_without_lease` — a `running` task with no owner or no lease;
 * `stale_fencing_token` — a token that is not the highest issued;
 * `pending_with_cancel_flag` — a `pending` task that `claim()` would refuse;
+* `pending_with_dead_dependency` — a `pending` task whose dependency is `failed`, `cancelled` or `blocked`, i.e. one that can never become runnable;
 * `cycle` — the stored graph is not acyclic.
 
 The load harness treats a non-empty `verify()` as a failure, which is what makes
@@ -230,6 +238,7 @@ including killing the calling process there.
 | Handler raises | executor thread | `fail()`: retry with exponential backoff, or terminal failure + block dependents |
 | Handler never returns | heartbeat timeout | `fail()` then `mark_lost()`; the late result is fenced |
 | Dependency failed terminally | recursive CTE | whole downstream cone → `blocked` |
+| New task, `add_dependency` or `requeue` meets a dead dependency | state check in the same transaction | task and its cone → `blocked`; never a pending wedge |
 | Cancellation | `cancel_requested` + heartbeat | pending tasks transition immediately; running tasks stop at the next `ctx.check()` |
 | Database locked | `SQLITE_BUSY` | busy timeout, then the **whole transaction body** is retried with jittered backoff |
 | Duplicate submission | `idempotency_key` / spec comparison | identical spec is a no-op; a conflicting spec raises `DuplicateTask` |

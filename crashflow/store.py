@@ -38,6 +38,10 @@ from crashflow.retry import RetryPolicy
 
 _SQLITE_MAX_VARIABLES = 900
 
+# States from which a dependency can never succeed again. A task waiting on
+# one of these can never become runnable, so it must be blocked, not pending.
+_DEAD_STATES = frozenset({"failed", "cancelled", "blocked"})
+
 
 def _chunks(items: Sequence[Any], size: int) -> Iterator[Sequence[Any]]:
     for i in range(0, len(items), size):
@@ -210,6 +214,28 @@ class TaskStore:
             for spec in chunk:
                 dep_state.setdefault(spec.id, "pending")
 
+            # A task whose dependency is already dead (failed, cancelled or
+            # blocked) can never become runnable. Inserting it as pending would
+            # leave it unclaimable forever, so it is born blocked — including
+            # when the dead dependency is another task in this same chunk.
+            dead_reason: dict[str, str] = {}
+            changed = True
+            while changed:
+                changed = False
+                for spec in chunk:
+                    if spec.id in existing or spec.id in dead_reason:
+                        continue
+                    for dep in spec.deps:
+                        if dep in dead_reason and dep not in existing:
+                            dead_reason[spec.id] = f"dependency {dep!r} blocked"
+                            changed = True
+                            break
+                        dep_st = dep_state.get(dep, "pending")
+                        if dep_st in _DEAD_STATES:
+                            dead_reason[spec.id] = f"dependency {dep!r} {dep_st}"
+                            changed = True
+                            break
+
             inserted = 0
             for spec in chunk:
                 row = existing.get(spec.id)
@@ -227,16 +253,19 @@ class TaskStore:
                 pending_deps = sum(
                     1 for dep in spec.deps if dep_state.get(dep, "pending") != "succeeded"
                 )
+                reason = dead_reason.get(spec.id)
+                state = "blocked" if reason is not None else "pending"
                 cur = conn.execute(
                     "INSERT INTO tasks (id, type, payload, state, priority, pending_deps,"
                     " max_attempts, max_reclaims, lease_ms, timeout_ms, next_run_at,"
-                    " idempotency_key, created_at, updated_at)"
-                    " VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    " idempotency_key, created_at, updated_at, finished_at, error)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                     " ON CONFLICT(id) DO NOTHING",
                     (
                         spec.id,
                         spec.type,
                         _json(spec.payload),
+                        state,
                         spec.priority,
                         pending_deps,
                         spec.max_attempts,
@@ -247,6 +276,8 @@ class TaskStore:
                         key,
                         now,
                         now,
+                        now if reason is not None else None,
+                        reason,
                     ),
                 )
                 if cur.rowcount == 0:  # pragma: no cover - lost a race, treat as existing
@@ -273,6 +304,8 @@ class TaskStore:
                         "pending_deps": pending_deps,
                     },
                 )
+                if reason is not None:
+                    self._event(conn, now, "blocked", spec.id, None, None, None, reason)
             return inserted
 
         return self.db.write(body)
@@ -307,11 +340,23 @@ class TaskStore:
         """Add one edge between two existing tasks, rejecting cycles."""
 
         def body(conn: sqlite3.Connection) -> None:
+            now = self.clock.now_ms()
+            states: dict[str, str] = {}
             for tid in (task_id, depends_on_id):
-                if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (tid,)).fetchone() is None:
+                row = conn.execute("SELECT state FROM tasks WHERE id = ?", (tid,)).fetchone()
+                if row is None:
                     raise TaskNotFound(tid)
+                states[tid] = row["state"]
             if task_id == depends_on_id:
                 raise CycleDetected([task_id, task_id])
+            if states[task_id] != "pending":
+                # Adding an edge to a running or finished task would make it
+                # depend on a task that is not done, which no scheduler can
+                # honour.
+                raise InvalidTask(
+                    f"cannot add a dependency to task {task_id!r} in state"
+                    f" {states[task_id]!r}; only pending tasks can gain dependencies"
+                )
             edges = [
                 (r["task_id"], r["depends_on_id"])
                 for r in conn.execute("SELECT task_id, depends_on_id FROM task_deps")
@@ -326,7 +371,7 @@ class TaskStore:
             self._recompute_pending_deps(conn, [task_id])
             self._event(
                 conn,
-                self.clock.now_ms(),
+                now,
                 "dependency_added",
                 task_id,
                 None,
@@ -334,6 +379,11 @@ class TaskStore:
                 None,
                 {"depends_on": depends_on_id},
             )
+            dep_state = states[depends_on_id]
+            if dep_state in _DEAD_STATES:
+                self._block_task(
+                    conn, now, task_id, f"dependency {depends_on_id!r} {dep_state}"
+                )
 
         self.db.write(body)
 
@@ -938,6 +988,21 @@ class TaskStore:
                     reset += 1
                     self._event(conn, now, "requeued", tid, None, None, None, reason)
             self._recompute_pending_deps(conn, targets)
+            # A requeued task (or dependent) whose dependency is dead can never
+            # become runnable; block it (and its cone) rather than leaving it
+            # pending forever.
+            for tid in targets:
+                dead = conn.execute(
+                    "SELECT d.depends_on_id, p.state FROM task_deps d"
+                    " JOIN tasks p ON p.id = d.depends_on_id"
+                    " WHERE d.task_id = ? AND p.state IN ('failed', 'cancelled', 'blocked')"
+                    " ORDER BY d.depends_on_id LIMIT 1",
+                    (tid,),
+                ).fetchone()
+                if dead is not None:
+                    self._block_task(
+                        conn, now, tid, f"dependency {dead['depends_on_id']!r} {dead['state']}"
+                    )
             return reset
 
         return self.db.write(body)
@@ -964,6 +1029,20 @@ class TaskStore:
                 f" WHERE id IN ({marks})",
                 tuple(chunk),
             )
+
+    def _block_task(
+        self, conn: sqlite3.Connection, now: int, task_id: str, reason: str
+    ) -> bool:
+        cur = conn.execute(
+            "UPDATE tasks SET state = 'blocked', error = ?, finished_at = ?, updated_at = ?"
+            " WHERE id = ? AND state = 'pending'",
+            (reason, now, now, task_id),
+        )
+        if cur.rowcount == 0:
+            return False
+        self._event(conn, now, "blocked", task_id, None, None, None, reason)
+        self._block_dependents(conn, now, task_id, f"dependency {task_id!r} blocked")
+        return True
 
     def _block_dependents(
         self, conn: sqlite3.Connection, now: int, task_id: str, reason: str
@@ -1181,6 +1260,23 @@ class TaskStore:
             "SELECT id FROM tasks WHERE state = 'pending' AND cancel_requested = 1"
         ):
             add("pending_with_cancel_flag", task_id=row["id"])
+
+        # claim() only runs a task when every dependency has succeeded, so a
+        # pending task with a failed, cancelled or blocked dependency can never
+        # run: a silent hang.
+        for row in self.db.query(
+            "SELECT t.id AS task_id, d.depends_on_id AS depends_on, p.state AS dep_state"
+            " FROM tasks t"
+            " JOIN task_deps d ON d.task_id = t.id"
+            " JOIN tasks p ON p.id = d.depends_on_id"
+            " WHERE t.state = 'pending' AND p.state IN ('failed', 'cancelled', 'blocked')"
+        ):
+            add(
+                "pending_with_dead_dependency",
+                task_id=row["task_id"],
+                depends_on=row["depends_on"],
+                dep_state=row["dep_state"],
+            )
 
         ids = [r["id"] for r in self.db.query("SELECT id FROM tasks")]
         edges = [

@@ -100,6 +100,23 @@ def test_add_dependency_requires_existing_tasks(store):
         store.add_dependency("a", "ghost")
 
 
+def test_add_dependency_rejects_a_task_that_is_not_pending(store):
+    store.add_tasks([spec("done"), spec("later")])
+    claim = store.claim("w1", limit=1)[0]
+    assert claim.id == "done"
+    store.complete("done", claim.fencing_token)
+    with pytest.raises(InvalidTask):
+        store.add_dependency("done", "later")
+
+    store.cancel("later")
+    store.add_task(spec("live"))
+    claim = store.claim("w1", limit=1)[0]
+    assert claim.id == "live"
+    with pytest.raises(InvalidTask):
+        store.add_dependency("live", "done")
+    assert store.verify() == []
+
+
 def test_idempotency_key_collision_across_tasks_is_rejected(store):
     store.add_task(TaskSpec(id="a", type="noop", idempotency_key="shared"))
     with pytest.raises(DuplicateTask):

@@ -200,6 +200,52 @@ transaction decide, because only the write can distinguish "lease lost" from
 Pinned by `tests/test_worker.py::test_a_timed_out_handler_cannot_complete_the_task_later`
 and `::test_worker_acknowledges_a_cancellation`.
 
+### D19 — A task could be scheduled on top of a dead dependency and wedge in `pending`
+
+Found by an adversarial probe of the specification's edge cases. A task whose
+dependency is already `failed`, `cancelled` or `blocked` can never become
+runnable: `claim()` only takes `pending_deps = 0` rows, and the dead dependency
+will never succeed. Yet three user-facing paths created exactly that row:
+
+* `add_tasks()` inserted a new task depending on a dead task as `pending` with
+  `pending_deps > 0` — unclaimable, never `blocked`, invisible to `verify()`;
+  the same happened transitively for a same-batch chain hanging off a dead
+  dependency;
+* `add_dependency()` attached a pending task to a dead task with the same
+  result;
+* `requeue()` reset a blocked task (and its cone) back to `pending` even when
+  the dependency that blocked it was still `failed` or `cancelled`.
+
+In all three cases the task hung forever and `is_idle()` stayed false, so
+`crashflow wait` and `--once` workers never returned — the "infinitely hung
+task" the specification forbids.
+
+Fixed by making "dead dependency ⇒ `blocked`" an invariant enforced in the
+same transaction as the write: `_insert_chunk()` computes dead dependencies
+over the chunk to a fixpoint and inserts such tasks as `blocked` with a
+`blocked` event; `add_dependency()` calls a new `_block_task()`, which also
+blocks the downstream cone; `requeue()` re-blocks any reset target that still
+has a dead dependency. `verify()` gained a `pending_with_dead_dependency`
+detector so the state can never exist silently again.
+
+Pinned by `tests/test_dependencies.py::test_a_new_task_depending_on_a_dead_task_is_born_blocked`,
+`::test_a_same_batch_chain_on_top_of_a_dead_task_is_born_blocked`,
+`::test_add_dependency_on_a_dead_task_blocks_the_task_and_its_dependents`,
+`::test_requeue_keeps_a_task_blocked_while_its_dependency_is_still_failed`,
+`::test_verify_detects_a_pending_task_with_a_dead_dependency`.
+
+### D20 — `add_dependency()` accepted a running or finished task
+
+The same probe showed that adding an edge to a task that is not `pending`
+succeeded silently and produced a stored state no scheduler can honour: a
+`succeeded` task depending on a pending task made `verify()` report
+`ran_with_unmet_dependency`, and a running task could gain a dependency it never
+waited for. `add_dependency()` now raises `InvalidTask` unless the dependent
+task is `pending`.
+
+Pinned by `tests/test_store.py::test_add_dependency_rejects_a_task_that_is_not_pending`
+and `tests/test_dependencies.py::test_add_dependency_on_a_succeeded_task_leaves_the_task_runnable`.
+
 ---
 
 ## 2. CLI, CI and harness defects
