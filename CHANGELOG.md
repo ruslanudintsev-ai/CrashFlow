@@ -42,4 +42,4 @@ First public alpha release.
 - Independent adversarial audit D1–D27 recorded in
   [`docs/DEFECTS.md`](docs/DEFECTS.md), each defect pinned by a regression test.
 
-[0.1.0-alpha]: https://github.com/ruslanudintsev-ai/crashflow/releases/tag/v0.1.0-alpha
+[0.1.0-alpha]: https://github.com/ruslanudintsev-ai/CrashFlow/releases/tag/v0.1.0-alpha

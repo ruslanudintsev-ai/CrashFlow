@@ -1,7 +1,7 @@
 # CrashFlow
 
-[![CI](https://github.com/ruslanudintsev-ai/crashflow/actions/workflows/ci.yml/badge.svg)](https://github.com/ruslanudintsev-ai/crashflow/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/ruslanudintsev-ai/crashflow?include_prereleases&label=release)](https://github.com/ruslanudintsev-ai/crashflow/releases)
+[![CI](https://github.com/ruslanudintsev-ai/CrashFlow/actions/workflows/ci.yml/badge.svg)](https://github.com/ruslanudintsev-ai/CrashFlow/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ruslanudintsev-ai/CrashFlow?include_prereleases&label=release)](https://github.com/ruslanudintsev-ai/CrashFlow/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A fault-tolerant engine for executing graphs of dependent tasks on a pool of
