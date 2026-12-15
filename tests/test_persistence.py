@@ -33,7 +33,30 @@ def test_journal_mode_is_wal(db):
 
 def test_schema_version_is_recorded(db):
     row = db.query_one("SELECT value FROM meta WHERE key = 'schema_version'")
-    assert row["value"] == "1"
+    assert row["value"] == "2"
+
+
+def test_v1_database_is_migrated_in_place(db_path):
+    # A v1 database had no checkpoints/approvals/uncertain_effects tables.
+    db = Database(db_path)
+    db.initialize()
+    for table in ("checkpoints", "approvals", "uncertain_effects"):
+        db.execute(f"DROP TABLE {table}")
+    db.execute("UPDATE meta SET value = '1' WHERE key = 'schema_version'")
+    db.close()
+
+    reopened = Database(db_path)
+    reopened.initialize()
+    try:
+        row = reopened.query_one("SELECT value FROM meta WHERE key = 'schema_version'")
+        assert row["value"] == "2"
+        names = {
+            r["name"]
+            for r in reopened.query("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        assert {"checkpoints", "approvals", "uncertain_effects"} <= names
+    finally:
+        reopened.close()
 
 
 def test_initialize_is_idempotent(db_path):
@@ -78,6 +101,8 @@ def test_completed_graph_stays_completed_after_restart(db_path):
         assert store2.counts() == {
             "pending": 0,
             "running": 0,
+            "awaiting_approval": 0,
+            "unknown": 0,
             "succeeded": 2,
             "failed": 0,
             "cancelled": 0,

@@ -18,11 +18,17 @@ independent worker processes, with automatic recovery when any of them dies.
   twice — see the honest framing in [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md).
 * Starvation-free priorities, cycle detection, cooperative cancellation,
   exponential backoff, an event log, and a CLI.
+* Built for **independent AI agents**: durable checkpoints, human approval
+  pauses, `unknown`-outcome parking instead of blind retries for non-idempotent
+  actions, and process-isolated handlers that can be force-killed — see
+  [`docs/INTEGRATION.md`](docs/INTEGRATION.md).
 
 > **Not exactly-once.** CrashFlow gives at-least-once delivery plus fencing.
 > Whether an external effect happens once depends on guarantees the *receiver*
 > must provide; they are listed explicitly in
-> [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) §1.
+> [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) §1. For ordinary sites without
+> idempotency support, CrashFlow parks a task whose external outcome is unknown
+> and waits for explicit reconciliation instead of repeating it.
 
 ---
 
@@ -125,6 +131,10 @@ python -m pytest --durations=10
 | `test_crash_recovery.py` | real subprocesses killed hard; `crash_before_apply` / `crash_after_apply` |
 | `test_load.py` | a scaled-down chaos run inside the suite |
 | `test_demo.py` | the live demo: real kill, lease expiry, recovery, SVG timeline |
+| `test_checkpoints_approvals.py` | checkpoint fencing/restore/cleanup, approval pause/approve/deny, privacy canary in events |
+| `test_uncertain_effects.py` | open effect marker → `unknown` with no retries, explicit resolve outcomes |
+| `test_isolated_handlers.py` | real child processes force-killed on timeout/cancel/lease loss, crash-after-publish, checkpoints, approvals |
+| `test_agent_integration.py` | CLI end-to-end with a simulated browser agent and hard-killed workers |
 | `test_ci_config.py` | the workflow files themselves: pytest jobs install the dev extra, package smoke tests, Trusted Publishing without stored tokens |
 
 ---
@@ -155,7 +165,7 @@ All 13 audit checks pass (`ok: true`): `no_lost_tasks`, `all_tasks_terminal`,
 `lock_injection_happened` — the last two fail the run if the chaos could not be
 injected at all, so a pass is not vacuous.
 
-The test suite is **301 tests**, all passing (`python -m pytest`, ≈ 150 s).
+The test suite is **350 tests**, all passing (`python -m pytest`, ≈ 150 s).
 The same chaos harness runs on every push in GitHub Actions on
 `ubuntu-latest`; its report is uploaded as the `loadtest-report` artifact.
 
@@ -188,6 +198,8 @@ crashflow/          the engine
 tests/              automated tests (unit, integration, real-process crash tests)
 bench/loadtest.py   the chaos load harness
 docs/ARCHITECTURE.md
+docs/INTEGRATION.md stable agent integration interface, checkpoints, approvals,
+                    unknown outcomes, isolated handlers and privacy rules
 docs/DEFECTS.md     defects found and fixed during development
 docs/LIMITATIONS.md honest limitations and required receiver-side guarantees
 docs/demo.svg       crash-recovery timeline rendered by scripts/demo.py
@@ -206,7 +218,9 @@ LICENSE             MIT
 ## Documentation
 
 * [Architecture](docs/ARCHITECTURE.md) — components, data model, claiming,
-  leases and fencing, priorities, invariants.
+  leases and fencing, priorities, invariants, agent integration primitives.
+* [Integration guide](docs/INTEGRATION.md) — stable handler API, checkpoints,
+  human approvals, unknown external outcomes, isolated handlers, privacy rules.
 * [Defects](docs/DEFECTS.md) — every defect found and fixed, each pinned by a
   test; plus design decisions and test-side corrections.
 * [Limitations](docs/LIMITATIONS.md) — what is *not* guaranteed, the receiver

@@ -19,9 +19,11 @@ idempotency key is stable, no duplicated external effect.
 
 from __future__ import annotations
 
+import json
 import logging
 import queue
 import signal
+import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
@@ -30,13 +32,22 @@ from typing import Any
 from crashflow.clock import Clock
 from crashflow.context import ExecutionContext, LeaseState
 from crashflow.errors import (
+    ApprovalDenied,
+    ApprovalPending,
     HandlerError,
     LeaseLost,
     PermanentError,
     TaskCancelled,
+    UncertainOutcome,
 )
 from crashflow.external import ExternalClient
 from crashflow.handlers import HandlerRegistry
+from crashflow.isolate import (
+    build_child_argv,
+    child_env,
+    error_payload,
+    exception_from_error,
+)
 from crashflow.models import ClaimedTask
 from crashflow.store import TaskStore
 
@@ -86,6 +97,8 @@ class WorkerStats:
     completed: int = 0
     failed: int = 0
     cancelled: int = 0
+    paused: int = 0
+    unknown: int = 0
     fenced_out: int = 0
     lease_lost: int = 0
     timeouts: int = 0
@@ -100,6 +113,8 @@ class WorkerStats:
             "completed": self.completed,
             "failed": self.failed,
             "cancelled": self.cancelled,
+            "paused": self.paused,
+            "unknown": self.unknown,
             "fenced_out": self.fenced_out,
             "lease_lost": self.lease_lost,
             "timeouts": self.timeouts,
@@ -314,40 +329,66 @@ class Worker:
         claim = inflight.claim
         worker_id = self.config.worker_id
         try:
-            try:
-                handler = self.registry.get(claim.type)
-            except HandlerError as exc:
-                # An unknown task type will never become known; fail it for good.
-                self.stats.failed += 1
-                self.store.fail(
-                    claim.id, claim.fencing_token, str(exc), permanent=True, worker_id=worker_id
+            target = self.registry.isolated_target(claim.type)
+            ctx: ExecutionContext | None = None
+            handler = None
+            if target is None:
+                try:
+                    handler = self.registry.get(claim.type)
+                except HandlerError as exc:
+                    # An unknown task type will never become known; fail it for good.
+                    self.stats.failed += 1
+                    self.store.fail(
+                        claim.id,
+                        claim.fencing_token,
+                        str(exc),
+                        permanent=True,
+                        worker_id=worker_id,
+                    )
+                    return
+                ctx = ExecutionContext(
+                    task_id=claim.id,
+                    task_type=claim.type,
+                    payload=claim.payload,
+                    attempt=claim.attempt,
+                    runs=claim.runs,
+                    fencing_token=claim.fencing_token,
+                    idempotency_key=claim.idempotency_key,
+                    worker_id=worker_id,
+                    lease_ms=claim.lease_ms,
+                    lease=inflight.lease,
+                    external=self.external,
+                    clock=self.clock,
+                    store=self.store,
+                    checkpoint=claim.checkpoint,
                 )
-                return
-
-            ctx = ExecutionContext(
-                task_id=claim.id,
-                task_type=claim.type,
-                payload=claim.payload,
-                attempt=claim.attempt,
-                runs=claim.runs,
-                fencing_token=claim.fencing_token,
-                idempotency_key=claim.idempotency_key,
-                worker_id=worker_id,
-                lease_ms=claim.lease_ms,
-                lease=inflight.lease,
-                external=self.external,
-                clock=self.clock,
-            )
             try:
-                result = handler(ctx)
+                if target is not None:
+                    result = self._run_isolated(inflight, target)
+                else:
+                    result = handler(ctx)  # type: ignore[misc]
             except LeaseLost:
                 # Our token is stale. Writing anything would be rejected; the
-                # task is already owned by somebody else.
+                # task is already owned by somebody else (or parked as unknown
+                # by the reaper if a non-idempotent effect was in flight).
                 self.stats.lease_lost += 1
                 return
             except TaskCancelled:
+                # Includes ApprovalDenied: a refused approval is final.
                 self.stats.cancelled += 1
                 self.store.cancel_running(claim.id, claim.fencing_token, worker_id=worker_id)
+                return
+            except ApprovalPending:
+                # request_approval already moved the task to awaiting_approval
+                # and released the lease; the worker slot is free again.
+                inflight.lease.mark_lost()
+                self.stats.paused += 1
+                return
+            except UncertainOutcome as exc:
+                # The handler itself declared that an external action may or may
+                # not have happened. Never retry blindly: park for reconciliation.
+                inflight.lease.mark_lost()
+                self._park_unknown_after_error(claim, worker_id, str(exc), exc.details)
                 return
             except PermanentError as exc:
                 self.stats.failed += 1
@@ -369,7 +410,7 @@ class Worker:
                 )
                 return
 
-            if ctx.notes and isinstance(result, dict):
+            if ctx is not None and ctx.notes and isinstance(result, dict):
                 result = {**result, "_notes": ctx.notes}
             # Deliberately no client-side check of the lease here: the write is
             # authoritative, and only it can tell a lost lease from a
@@ -397,6 +438,220 @@ class Worker:
                 self.stats.fenced_out += 1
         finally:
             self._untrack(claim.id, inflight)
+
+    def _park_unknown_after_error(
+        self, claim: ClaimedTask, worker_id: str, reason: str, extra: dict | None = None
+    ) -> None:
+        details = dict(extra or {})
+        effects = [item["effect"] for item in self.store.uncertain_effects(claim.id)]
+        if effects:
+            details.setdefault("effects", effects)
+        parked = self.store.mark_unknown(
+            claim.id,
+            claim.fencing_token,
+            reason,
+            worker_id=worker_id,
+            details=details or None,
+        )
+        if parked:
+            self.stats.unknown += 1
+        else:
+            self.stats.fenced_out += 1
+
+    # --------------------------------------------------------- isolated handlers
+
+    def _run_isolated(self, inflight: _Inflight, target: str) -> Any:
+        """Run one handler in a child process and proxy its context calls.
+
+        A reader thread feeds protocol lines into a queue so this loop can
+        poll the lease every ~50 ms. That polling is what makes force-stop
+        real: on timeout, cancellation or lease loss the child is killed with
+        ``proc.kill()`` even if it is blocked inside a browser or network call.
+        """
+        claim = inflight.claim
+        proc = subprocess.Popen(
+            build_child_argv(target),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=None,
+            text=True,
+            encoding="utf-8",
+            bufsize=1,
+            env=child_env(),
+        )
+        lines: queue.Queue[Any] = queue.Queue()
+
+        def _pump() -> None:
+            try:
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        lines.put(line)
+            except (OSError, ValueError):  # pragma: no cover - pipe closed on kill
+                pass
+            finally:
+                lines.put(None)
+
+        reader = threading.Thread(
+            target=_pump, name=f"isolate-{claim.id}", daemon=True
+        )
+        reader.start()
+
+        def _send(frame: dict) -> None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.write(json.dumps(frame, separators=(",", ":"), default=str) + "\n")
+                    proc.stdin.flush()
+            except (OSError, ValueError):  # pragma: no cover - child already gone
+                pass
+
+        try:
+            while True:
+                # Raises LeaseLost / TaskCancelled as soon as the heartbeat marks
+                # this lease; the finally block then kills the child.
+                inflight.lease.check()
+                try:
+                    line = lines.get(timeout=0.05)
+                except queue.Empty:
+                    if proc.poll() is not None and lines.empty():
+                        raise HandlerError(
+                            f"isolated handler {claim.type!r} exited with code"
+                            f" {proc.returncode} before returning a result"
+                        ) from None
+                    continue
+                if line is None:
+                    rc = proc.wait(timeout=5)
+                    raise HandlerError(
+                        f"isolated handler {claim.type!r} exited with code {rc}"
+                        " before returning a result"
+                    )
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise HandlerError(
+                        f"isolated handler produced invalid protocol output: {exc}"
+                    ) from exc
+                op = msg.get("op")
+                if op == "hello":
+                    _send(
+                        {
+                            "ok": True,
+                            "meta": {
+                                "task_id": claim.id,
+                                "task_type": claim.type,
+                                "payload": claim.payload,
+                                "attempt": claim.attempt,
+                                "runs": claim.runs,
+                                "fencing_token": claim.fencing_token,
+                                "idempotency_key": claim.idempotency_key,
+                                "worker_id": self.config.worker_id,
+                                "lease_ms": claim.lease_ms,
+                                "checkpoint": claim.checkpoint,
+                            },
+                        }
+                    )
+                    continue
+                if op == "result":
+                    result = msg.get("result")
+                    notes = msg.get("notes") or {}
+                    if notes and isinstance(result, dict):
+                        result = {**result, "_notes": notes}
+                    return result
+                if op == "error":
+                    raise exception_from_error(
+                        str(msg.get("error", "HandlerError")),
+                        str(msg.get("message", "")),
+                        details=msg.get("details"),
+                        action=msg.get("action"),
+                    )
+                try:
+                    value = self._isolated_request(inflight, msg)
+                except Exception as exc:
+                    # Handler-side exceptions (external failures, approval
+                    # requests, lease loss) travel back to the child so its
+                    # own try/except sees them, exactly like in-process code.
+                    _send({"ok": False, **error_payload(exc)})
+                    continue
+                _send({"ok": True, "value": value})
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:  # pragma: no cover - already reaped
+                    pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:  # pragma: no cover - defensive
+                pass
+            for stream in (proc.stdin, proc.stdout):
+                try:
+                    if stream is not None:
+                        stream.close()
+                except OSError:  # pragma: no cover - defensive
+                    pass
+            reader.join(timeout=1.0)
+
+    def _isolated_request(self, inflight: _Inflight, msg: dict) -> Any:
+        claim = inflight.claim
+        worker_id = self.config.worker_id
+        op = msg.get("op")
+        if op == "check":
+            inflight.lease.check()
+            return None
+        if op == "save_state":
+            if not self.store.save_checkpoint(
+                claim.id, claim.fencing_token, msg.get("state"), worker_id=worker_id
+            ):
+                raise LeaseLost(f"lease for task {claim.id!r} was lost")
+            return None
+        if op == "begin_effect":
+            if not self.store.begin_uncertain_effect(
+                claim.id,
+                claim.fencing_token,
+                str(msg.get("effect", "")),
+                details=msg.get("details") or {},
+                worker_id=worker_id,
+            ):
+                raise LeaseLost(f"lease for task {claim.id!r} was lost")
+            return None
+        if op == "end_effect":
+            if not self.store.end_uncertain_effect(
+                claim.id,
+                claim.fencing_token,
+                str(msg.get("effect", "")),
+                worker_id=worker_id,
+            ):
+                raise LeaseLost(f"lease for task {claim.id!r} was lost")
+            return None
+        if op == "require_approval":
+            action = str(msg.get("action", ""))
+            decision = self.store.approval_decision(claim.id, action)
+            if decision == "approved":
+                return None
+            if decision == "denied":
+                raise ApprovalDenied(action)
+            if not self.store.request_approval(
+                claim.id,
+                claim.fencing_token,
+                action,
+                details=msg.get("details") or {},
+                requested_by=worker_id,
+                worker_id=worker_id,
+            ):
+                raise LeaseLost(f"lease for task {claim.id!r} was lost")
+            raise ApprovalPending(action)
+        if op == "call_external":
+            inflight.lease.check()
+            if self.external is None:
+                raise HandlerError("this worker has no external client configured")
+            suffix = str(msg.get("suffix", ""))
+            key = f"{claim.idempotency_key}#{suffix}" if suffix else claim.idempotency_key
+            return self.external.call(
+                idempotency_key=key,
+                fencing_token=claim.fencing_token,
+                operation=str(msg.get("operation", "")),
+                params=msg.get("params") or {},
+            )
+        raise HandlerError(f"unknown isolated-handler request {op!r}")
 
     # ----------------------------------------------------------------- heartbeat
 
@@ -483,6 +738,12 @@ class Worker:
                 )
             except Exception as exc:  # pragma: no cover - defensive
                 log.warning("release failed during shutdown: %s", exc)
+            # release() gave the leases back (or parked tasks whose external
+            # effect is uncertain); marking the local mirrors lost stops
+            # in-process handlers at their next check and makes the isolated
+            # runner kill its child processes instead of lingering.
+            for item in remaining:
+                item.lease.mark_lost()
 
         for _ in range(self.config.threads):
             self._queue.put(_SENTINEL)

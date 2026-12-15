@@ -4,10 +4,19 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from crashflow.errors import HandlerError, LeaseLost, TaskCancelled
+from crashflow.errors import (
+    ApprovalDenied,
+    ApprovalPending,
+    HandlerError,
+    LeaseLost,
+    TaskCancelled,
+)
 from crashflow.external import ExternalClient
+
+if TYPE_CHECKING:  # pragma: no cover
+    from crashflow.store import TaskStore
 
 
 class LeaseState:
@@ -74,8 +83,10 @@ class ExecutionContext:
         "lease_ms",
         "lease",
         "notes",
+        "state",
         "_external",
         "_clock",
+        "_store",
     )
 
     def __init__(
@@ -93,6 +104,8 @@ class ExecutionContext:
         lease: LeaseState,
         external: ExternalClient | None = None,
         clock: Any = None,
+        store: TaskStore | None = None,
+        checkpoint: Any = None,
     ) -> None:
         self.task_id = task_id
         self.task_type = task_type
@@ -105,8 +118,13 @@ class ExecutionContext:
         self.lease_ms = lease_ms
         self.lease = lease
         self.notes: dict[str, Any] = {}
+        # Intermediate state restored from the last durable checkpoint (``{}``
+        # on the first run). Mutate it and call :meth:`save_state` at safe
+        # points; a reclaimed or resumed attempt gets the last saved copy.
+        self.state = {} if checkpoint is None else checkpoint
         self._external = external
         self._clock = clock
+        self._store = store
 
     # ------------------------------------------------------------- liveness
 
@@ -135,7 +153,35 @@ class ExecutionContext:
     def note(self, key: str, value: Any) -> None:
         self.notes[key] = value
 
-    # -------------------------------------------------------------- external
+    # ---------------------------------------------------------- durable state
+
+    def save_state(self, state: Any = None) -> None:
+        """Persist intermediate state under this lease.
+
+        ``state`` replaces :attr:`state` when given; otherwise the current
+        :attr:`state` object is saved. Checkpoints survive lease expiry, worker
+        crashes and retries, and are deleted when the task reaches a terminal
+        state. If the lease was lost this raises :class:`LeaseLost` so the
+        handler stops instead of continuing on a stale token.
+        """
+        if state is not None:
+            self.state = state
+        if self._store is None:
+            raise HandlerError("checkpointing requires a handler context bound to a store")
+        try:
+            saved = self._store.save_checkpoint(
+                self.task_id,
+                self.fencing_token,
+                self.state,
+                worker_id=self.worker_id,
+            )
+        except (TypeError, ValueError) as exc:
+            raise HandlerError(f"checkpoint is not JSON-serialisable: {exc}") from exc
+        if not saved:
+            self.lease.mark_lost()
+            raise LeaseLost(f"lease for task {self.task_id!r} was lost while saving state")
+
+    # ------------------------------------------------------ external effects
 
     def call_external(
         self, operation: str, params: dict | None = None, *, suffix: str = ""
@@ -157,3 +203,81 @@ class ExecutionContext:
             operation=operation,
             params=params or {},
         )
+
+    def begin_uncertain_effect(
+        self, effect: str, details: dict | None = None
+    ) -> None:
+        """Mark a non-idempotent external action as *about to be attempted*.
+
+        Pair every call with :meth:`end_uncertain_effect` once the outcome is
+        known (the action either definitely happened or definitely did not).
+        While a marker is open, losing the lease for any reason — process kill,
+        timeout, shutdown, fencing — moves the task to ``unknown`` instead of
+        retrying it, because the action may already have taken effect outside
+        CrashFlow's control. CrashFlow cannot undo it; a human or a
+        reconciliation step decides via :meth:`TaskStore.resolve_unknown`.
+        """
+        self.check()
+        if self._store is None:
+            raise HandlerError("uncertain effects require a handler context bound to a store")
+        if not self._store.begin_uncertain_effect(
+            self.task_id,
+            self.fencing_token,
+            effect,
+            details=details,
+            worker_id=self.worker_id,
+        ):
+            self.lease.mark_lost()
+            raise LeaseLost(
+                f"lease for task {self.task_id!r} was lost while marking effect {effect!r}"
+            )
+
+    def end_uncertain_effect(self, effect: str) -> None:
+        """Close the marker opened by :meth:`begin_uncertain_effect`.
+
+        Call it only after the external outcome is confirmed (applied, or
+        definitively rejected before applying).
+        """
+        self.check()
+        if self._store is None:
+            raise HandlerError("uncertain effects require a handler context bound to a store")
+        if not self._store.end_uncertain_effect(
+            self.task_id, self.fencing_token, effect, worker_id=self.worker_id
+        ):
+            self.lease.mark_lost()
+            raise LeaseLost(
+                f"lease for task {self.task_id!r} was lost while closing effect {effect!r}"
+            )
+
+    # ------------------------------------------------------------- approvals
+
+    def require_approval(self, action: str, details: dict | None = None) -> None:
+        """Block the action until a human approves it.
+
+        On first call the task is parked in ``awaiting_approval``, the worker
+        slot is released and :class:`ApprovalPending` unwinds the handler. After
+        :meth:`TaskStore.approve` the task is claimed again (possibly by another
+        worker) and calls to ``require_approval`` for the same ``action`` return
+        immediately. A refusal raises :class:`ApprovalDenied`.
+        """
+        self.check()
+        if self._store is None:
+            raise HandlerError("approvals require a handler context bound to a store")
+        decision = self._store.approval_decision(self.task_id, action)
+        if decision == "approved":
+            return
+        if decision == "denied":
+            raise ApprovalDenied(action)
+        if not self._store.request_approval(
+            self.task_id,
+            self.fencing_token,
+            action,
+            details=details,
+            requested_by=self.worker_id,
+            worker_id=self.worker_id,
+        ):
+            self.lease.mark_lost()
+            raise LeaseLost(
+                f"lease for task {self.task_id!r} was lost while requesting approval"
+            )
+        raise ApprovalPending(action)

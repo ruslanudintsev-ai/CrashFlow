@@ -170,6 +170,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         target = args.external or f"{args.db}.external"
         external = open_client(target, durability=args.external_durability)
     registry = default_registry()
+    for spec in args.isolated_handler or []:
+        type_name, sep, target = spec.partition("=")
+        if not sep or not type_name.strip() or not target.strip():
+            raise ValueError(
+                f"--isolated-handler expects TYPE=module:function, got {spec!r}"
+            )
+        registry.register_isolated(type_name.strip(), target.strip())
     config = WorkerConfig(
         worker_id=args.worker_id or _default_worker_id(),
         threads=args.threads,
@@ -219,7 +226,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     try:
         if args.task:
             task = store.get_task(args.task)
-            _print(task.to_dict(), as_json=True)
+            detail = task.to_dict()
+            detail["has_checkpoint"] = bool(store.load_checkpoint(args.task))
+            detail["approvals"] = store.approvals(args.task)
+            detail["uncertain_effects"] = store.uncertain_effects(args.task)
+            _print(detail, as_json=True)
             return 0
         counts = store.counts()
         running = [
@@ -235,10 +246,19 @@ def cmd_status(args: argparse.Namespace) -> int:
         if args.json:
             _print({"counts": counts, "running": running}, as_json=True)
             return 0
-        print("state       count")
-        for state in ("pending", "running", "succeeded", "failed", "cancelled", "blocked"):
-            print(f"{state:<11} {counts.get(state, 0):>6}")
-        print(f"{'total':<11} {counts.get('total', 0):>6}")
+        print("state            count")
+        for state in (
+            "pending",
+            "running",
+            "awaiting_approval",
+            "unknown",
+            "succeeded",
+            "failed",
+            "cancelled",
+            "blocked",
+        ):
+            print(f"{state:<16} {counts.get(state, 0):>6}")
+        print(f"{'total':<16} {counts.get('total', 0):>6}")
         if running:
             print(f"\nrunning ({len(running)}):")
             for row in running[: args.limit]:
@@ -276,6 +296,39 @@ def cmd_requeue(args: argparse.Namespace) -> int:
     try:
         count = store.requeue(args.id, reason=args.reason)
         print(json.dumps({"id": args.id, "reset": count}))
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    db, store = _open_store(args)
+    try:
+        approved = store.approve(args.id, args.action, reason=args.reason)
+        print(json.dumps({"id": args.id, "action": args.action, "approved": approved}))
+        return 0 if approved else 1
+    finally:
+        db.close()
+
+
+def cmd_deny(args: argparse.Namespace) -> int:
+    db, store = _open_store(args)
+    try:
+        denied = store.deny(args.id, args.action, reason=args.reason)
+        print(json.dumps({"id": args.id, "action": args.action, "denied": denied}))
+        return 0 if denied else 1
+    finally:
+        db.close()
+
+
+def cmd_resolve(args: argparse.Namespace) -> int:
+    db, store = _open_store(args)
+    try:
+        result = json.loads(args.result) if args.result else None
+        state = store.resolve_unknown(
+            args.id, outcome=args.outcome, result=result, reason=args.reason
+        )
+        print(json.dumps({"id": args.id, "state": state}))
         return 0
     finally:
         db.close()
@@ -403,6 +456,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--retry-base-ms", type=int, default=200)
     p.add_argument("--retry-max-ms", type=int, default=60_000)
     p.add_argument("--stats-file", default=None)
+    p.add_argument(
+        "--isolated-handler",
+        action="append",
+        default=[],
+        metavar="TYPE=module:function",
+        help="run TYPE in a killable child process via this importable handler (repeatable)",
+    )
     p.set_defaults(func=cmd_run)
 
     p = sub.add_parser("stop", help="ask workers to stop gracefully")
@@ -437,6 +497,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("id")
     p.add_argument("--reason", default="requeued by operator")
     p.set_defaults(func=cmd_requeue)
+
+    p = sub.add_parser("approve", help="grant a pending approval request")
+    _add_common(p)
+    p.add_argument("id")
+    p.add_argument("action")
+    p.add_argument("--reason", default=None)
+    p.set_defaults(func=cmd_approve)
+
+    p = sub.add_parser("deny", help="refuse a pending approval request")
+    _add_common(p)
+    p.add_argument("id")
+    p.add_argument("action")
+    p.add_argument("--reason", default=None)
+    p.set_defaults(func=cmd_deny)
+
+    p = sub.add_parser(
+        "resolve", help="apply a human decision to a task with an unknown external outcome"
+    )
+    _add_common(p)
+    p.add_argument("id")
+    p.add_argument("--outcome", required=True, choices=("succeeded", "failed", "retry"))
+    p.add_argument("--result", default=None, help="JSON result for --outcome succeeded")
+    p.add_argument("--reason", default=None)
+    p.set_defaults(func=cmd_resolve)
 
     p = sub.add_parser("verify", help="check store invariants and the external ledger")
     _add_common(p)

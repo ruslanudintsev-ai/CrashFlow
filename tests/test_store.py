@@ -316,6 +316,8 @@ def test_counts_cover_every_state(store):
     assert set(counts) == {
         "pending",
         "running",
+        "awaiting_approval",
+        "unknown",
         "succeeded",
         "failed",
         "cancelled",

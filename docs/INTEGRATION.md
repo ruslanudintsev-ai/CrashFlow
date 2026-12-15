@@ -1,0 +1,432 @@
+# Integrating an independent AI agent with CrashFlow
+
+CrashFlow is the reliability layer; the agent is the execution layer. This
+document is the stable contract between them. It is written so that a browser
+agent such as [WebHands](https://github.com/ruslanudintsev-ai/WebHands) — or any
+other agent that drives non-idempotent external actions — can use CrashFlow
+without CrashFlow depending on it.
+
+Nothing in `crashflow` imports WebHands, a browser, an LLM or any third-party
+package. The examples below use fake data only.
+
+---
+
+## 1. Responsibility split
+
+| CrashFlow | Your agent handler |
+| --- | --- |
+| Queue storage, DAG dependencies, priority | Browser / tool control |
+| Task distribution, leases, heartbeats | LLM planning and prompting |
+| Crash recovery, reaping, retry budgets | Tab isolation, page actions |
+| Fencing tokens on every state write | Deciding what action to take |
+| Task states and status API | Verification of page/effect state |
+| Execution event log | Privacy of page content and secrets |
+
+CrashFlow guarantees a task is executed to a terminal state as a *task*, even
+under arbitrary process kills. It does **not** guarantee exactly-once execution
+of an arbitrary external action. See §7.
+
+---
+
+## 2. What already existed vs. what was added
+
+The pre-integration audit found a usable core: `TaskStore`, `Worker`,
+`HandlerRegistry` with in-process handlers, `ExecutionContext` with
+`check()/sleep()/note()/call_external()`, retries, leases, fencing, timeouts,
+crash recovery and an append-only event log. It was **not** enough for an agent
+that performs non-idempotent actions, because a handler could not checkpoint
+progress, pause for a human, or report "the external outcome is unknown".
+
+Added for integration (all additive, schema v2 migrates v1 databases in place):
+
+* durable, fenced **checkpoints** (`ctx.state`, `ctx.save_state()`);
+* **uncertain-effect markers** (`ctx.begin_uncertain_effect` /
+  `ctx.end_uncertain_effect`, `UncertainOutcome`) and the `unknown` state with
+  explicit operator reconciliation;
+* **human approval pauses** (`ctx.require_approval`, `store.approve/deny`, the
+  `awaiting_approval` state, CLI `approve` / `deny`);
+* **process-isolated handlers** (`register_isolated`,
+  `--isolated-handler TYPE=module:function`) that can be force-killed on
+  timeout, cancellation or lease loss;
+* CLI `resolve`, extended `status --task`, and public exports in
+  `crashflow/__init__.py`.
+
+No existing feature was duplicated: retries, leases, timeouts, dependencies and
+external calls keep working as before.
+
+---
+
+## 3. Public API
+
+Import everything from the package root:
+
+```python
+from crashflow import (
+    Database, TaskStore, TaskSpec, TaskState, ClaimedTask, TaskRow,
+    Worker, WorkerConfig, WorkerStats,
+    HandlerRegistry, default_registry, ExecutionContext,
+    ApprovalDenied, ApprovalPending, UncertainOutcome,
+    HandlerError, PermanentError, RetryableError, LeaseLost, TaskCancelled,
+)
+```
+
+### 3.1 Python API
+
+```python
+from crashflow import Database, HandlerRegistry, TaskSpec, TaskStore, Worker, WorkerConfig
+
+db = Database("tasks.db")
+db.initialize()
+store = TaskStore(db)
+
+registry = HandlerRegistry()
+registry.register("browser", my_browser_handler)            # in-process, cooperative
+registry.register_isolated("browser_iso", "my_agent.handlers:browser_publish")  # killable child
+
+store.add_task(TaskSpec(
+    id="post-42",
+    type="browser",
+    payload={"site_db": "site.db", "text": "fake test post"},  # no secrets here!
+    max_attempts=3,
+    timeout_ms=60_000,
+))
+
+worker = Worker(store, registry, WorkerConfig(worker_id="w1", threads=2))
+stats = worker.run()
+```
+
+`WorkerStats` exposes `claimed`, `completed`, `failed`, `cancelled`, `paused`,
+`unknown`, `lease_lost`, `timeouts`, `fenced_out`, `reclaimed`, … `paused`
+counts tasks that parked in `awaiting_approval`; `unknown` counts tasks parked
+by `UncertainOutcome` (a handler exception that raises with an open marker is
+parked inside `store.fail()` and counted as `failed`).
+
+### 3.2 CLI
+
+```bash
+python -m crashflow init
+python -m crashflow add --id post-42 --type browser \
+  --payload '{"site_db":"site.db","text":"fake test post"}' --timeout-ms 60000
+python -m crashflow run --isolated-handler browser=my_agent.handlers:browser_publish
+python -m crashflow status --json
+python -m crashflow status --task post-42        # includes checkpoint flag, approvals, uncertain_effects
+python -m crashflow approve post-42 publish --reason "checked by human"
+python -m crashflow deny post-42 publish --reason "not allowed"
+python -m crashflow resolve post-42 --outcome succeeded --result '{"published": true}' --reason "verified on page"
+python -m crashflow resolve post-42 --outcome failed --reason "post never appeared"
+python -m crashflow resolve post-42 --outcome retry --reason "verified absent, safe to retry"
+```
+
+`--isolated-handler` may be repeated. In-process custom handlers are registered
+through the Python `Worker` API; the CLI only knows the built-in handlers plus
+the isolated ones you pass.
+
+### 3.3 Task states
+
+| State | Terminal | Meaning |
+| --- | --- | --- |
+| `pending` | no | waiting for dependencies or for a worker |
+| `running` | no | leased by a worker |
+| `awaiting_approval` | no | paused on `ctx.require_approval`; no lease, worker slot is free |
+| `unknown` | no | an external action may or may not have happened; **never retried automatically** |
+| `succeeded` | yes | handler returned a result |
+| `failed` | yes | permanent failure or attempt budget exhausted |
+| `cancelled` | yes | cancelled or approval denied |
+| `blocked` | yes | a dependency failed, was cancelled or is blocked |
+
+`verify()` checks the new invariants `awaiting_approval_without_request` and
+`stale_lease` in addition to the existing ones.
+
+---
+
+## 4. Handler contract
+
+A handler is `(ctx: ExecutionContext) -> result`; `result` must be
+JSON-serialisable (a `dict` is recommended).
+
+### 4.1 Context surface
+
+Attributes: `task_id`, `task_type`, `payload`, `attempt` (failures already
+recorded), `runs` (executions so far, including this one), `fencing_token`,
+`idempotency_key`, `worker_id`, `lease_ms`, `state` (checkpoint), `notes`.
+
+Methods:
+
+* `ctx.check()` — cooperation point; raises `LeaseLost` or `TaskCancelled`.
+  Call it regularly around everything that can block.
+* `ctx.sleep(ms)` — sleeps in chunks and checks while sleeping.
+* `ctx.note(key, value)` — attaches `_notes` to a dict result (not persisted as
+  task state).
+* `ctx.save_state(state=None)` / `ctx.state` — durable checkpoint (§5).
+* `ctx.begin_uncertain_effect(name, details=None)` /
+  `ctx.end_uncertain_effect(name)` — marker around a non-idempotent action (§6).
+* `ctx.require_approval(action, details=None)` — human gate (§8).
+* `ctx.call_external(operation, params, suffix="")` — idempotent external call
+  through the configured `ExternalClient` (stable key derived from the task,
+  fencing token attached). Not required for agents that talk to their own
+  services directly.
+
+### 4.2 Raising
+
+| Raised | Effect |
+| --- | --- |
+| any ordinary exception / `HandlerError` | retry with backoff up to `max_attempts`; if an uncertain-effect marker is open, the task is parked `unknown` instead |
+| `PermanentError` | terminal `failed`, dependents `blocked`. **Only use when no external consequence can be uncertain**; a permanent failure clears markers and checkpoints |
+| `UncertainOutcome(reason, details)` | parks the task `unknown` immediately (no retry) |
+| `ApprovalDenied` | only raised by `require_approval` when a human denied |
+| `LeaseLost` / `TaskCancelled` | stop work and return; the worker already knows |
+
+### 4.3 Minimal agent handler
+
+```python
+def publish(ctx):
+    site_db = ctx.payload["site_db"]
+    text = ctx.payload["text"]
+
+    ctx.check()
+    # Resume after a crash: verify the page instead of trusting or repeating.
+    if ctx.state.get("publish_confirmed"):
+        if post_is_visible(site_db, text):
+            return {"published": True, "verified": True}
+        raise UncertainOutcome("checkpoint says published but post is not visible",
+                               {"text": text})
+
+    ctx.require_approval("publish", {"text": text})       # pause for a human
+
+    ctx.begin_uncertain_effect("publish", {"text": text})
+    ctx.save_state({"publish_started": True, "text": text})
+    submit_post(site_db, text)                            # non-idempotent!
+    ctx.end_uncertain_effect("publish")                   # only once outcome is known
+    ctx.save_state({"publish_confirmed": True, "text": text})
+    return {"published": True}
+```
+
+`tests/agent_handlers.py` contains the full reference implementation used by the
+test suite, with modes for crash-before, crash-after-publish, hang before/after,
+uncertain outcome, approval and checkpointed page walking.
+
+---
+
+## 5. Checkpoints and safe resumption
+
+* Mutate `ctx.state` and call `ctx.save_state()` at safe points (after each
+  completed page/step). Passing a value replaces `ctx.state`.
+* Every save is a fenced write (`WHERE state='running' AND fencing_token=?`). A
+  stale worker gets `LeaseLost` and cannot overwrite a newer owner's state.
+* The latest checkpoint is restored into `ctx.state` on the next claim —
+  after a retry, a worker crash + lease expiry, a shutdown release, an approval
+  resume, or `resolve_unknown(..., outcome="retry")`.
+* `ctx.save_state()` requires a store-bound context (always true inside a
+  worker); constructing `ExecutionContext` manually without a store raises
+  `HandlerError`.
+* Checkpoints are stored locally in the `checkpoints` table, never in the event
+  log, and are deleted when the task reaches `succeeded`, `failed` or
+  `cancelled`, when a task is denied, or when `store.requeue()` resets it.
+  `resolve_unknown(retry)` intentionally keeps the checkpoint.
+
+Checkpointing progress is necessary but not sufficient: after a crash the
+handler must still **verify external state** before trusting its own checkpoint
+or repeating a non-idempotent action.
+
+---
+
+## 6. Unknown external outcomes (no blind retry)
+
+Ordinary web sites and APIs do not support idempotency keys. For a
+non-idempotent action, bracket it with a marker:
+
+```python
+ctx.begin_uncertain_effect("publish", {"text": text})
+# ... perform the action ...
+ctx.end_uncertain_effect("publish")
+```
+
+While a marker is open, CrashFlow will not retry the task:
+
+| Event while marker is open | Result |
+| --- | --- |
+| handler raises a retryable exception | task parked `unknown`; no attempt consumed |
+| worker times out or is killed and lease expires | reaper parks `unknown` (`reason: lease_expired`) |
+| worker shuts down and releases mid-action | parked `unknown` (`reason: released`) |
+| handler raises `UncertainOutcome` | parked `unknown` |
+| task is cancelled | `cancelled` (operator's explicit intent), markers cleared |
+
+An `unknown` task is never claimed by any worker, regardless of time. Its
+markers stay in place until an operator resolves it:
+
+```python
+store.resolve_unknown("post-42", outcome="succeeded", result={"published": True},
+                      reason="verified on page")
+store.resolve_unknown("post-42", outcome="failed", reason="post never appeared")
+store.resolve_unknown("post-42", outcome="retry", reason="verified absent, safe to retry")
+```
+
+* `succeeded` → `succeeded`, dependents unblocked, markers/checkpoint cleared.
+* `failed` → `failed` with `reason`, dependents blocked, markers/checkpoint cleared.
+* `retry` → `pending`, markers deleted, checkpoint kept, claimable immediately.
+
+Only an `unknown` task can be resolved (otherwise `InvalidTask`); an unknown
+outcome must be `succeeded`, `failed` or `retry` (otherwise `ValueError`).
+`uncertain_effects(task_id)` / `status --task` list the pending markers.
+
+If the handler closes the marker with `end_uncertain_effect()` before failing
+(e.g. the site definitively rejected the request), normal retry policy applies.
+
+---
+
+## 7. What CrashFlow does and does not guarantee
+
+**Does:**
+
+* A task is never lost and never runs with an unmet dependency.
+* A stale worker can never write task state (fencing on every write).
+* A task whose non-idempotent action was in flight when anything went wrong is
+  parked `unknown`, not retried.
+* Checkpoints, approvals and markers are cleaned up on terminal transitions and
+  never appear in the event log (only names/counts appear).
+
+**Does not:**
+
+* Undo an external action that already happened.
+* Know whether a publish/charge/delete reached the remote side.
+* Provide exactly-once against an arbitrary external service.
+
+CrashFlow's task state becomes effectively-once for external effects only when
+the receiver honours the contract in [`LIMITATIONS.md`](LIMITATIONS.md) §1
+(idempotency by key, atomic effect+key, durable key, monotonic fencing, safe to
+lose the response). For ordinary sites that do not support such a contract, the
+correct pattern is the one above: verify page state after a crash, marker →
+`unknown` → human/reconciliation resolution. Never use `ctx.call_external` for a
+non-idempotent endpoint that ignores idempotency keys.
+
+---
+
+## 8. Human approval pauses
+
+```python
+ctx.require_approval("publish", {"text": text})   # details are for the operator
+```
+
+* First call moves the task to `awaiting_approval`, clears owner/lease/fencing
+  so no worker slot or lease is held, records a pending approval row and raises
+  `ApprovalPending`; the worker unwinds.
+* A waiting task does not keep workers polling (`is_idle()` returns true) and
+  its dependents stay `pending`.
+* `store.approve(task_id, action, reason=...)` → task returns to `pending`
+  preserving its checkpoint; the next run calls `require_approval` again, gets
+  `"approved"` and continues. Approving twice returns `False`.
+* `store.deny(task_id, action, reason=...)` → approval `"denied"`, task
+  `cancelled`, checkpoint/approvals/markers cleared, dependents `blocked`.
+* `require_approval` raises `ApprovalDenied` when it sees a denied decision.
+* CLI: `python -m crashflow approve|deny ID ACTION [--reason ...]`.
+* Approvals are per `(task_id, action)`, so one task can gate several steps.
+
+The approval decision must be made on **verified facts**, not on an unverified
+checkpoint: an operator approving `publish` after a crash should first check
+whether the post already exists (see the reference handler).
+
+---
+
+## 9. Force-stopping a hung handler
+
+An in-process Python handler cannot be safely killed: a thread blocked in a
+browser driver or socket ignores `ctx.check()` until it returns, and its result
+is only fenced (discarded) when it eventually arrives. That is fine for state
+correctness but wastes a worker thread.
+
+Register the handler as **process-isolated** to make stopping real:
+
+```python
+registry.register_isolated("browser", "my_agent.handlers:browser_publish")
+```
+
+```bash
+python -m crashflow run --isolated-handler browser=my_agent.handlers:browser_publish
+```
+
+The handler function is unchanged: it runs in `python -c` child process and
+receives a proxy context that forwards `check`, `sleep`, `save_state`,
+`call_external`, `begin/end_uncertain_effect` and `require_approval` to the
+parent over a line-delimited JSON pipe. The database is still mutated only by
+the parent through fenced store calls. Handler `print()` output is redirected to
+stderr, so it cannot corrupt the protocol.
+
+On timeout, cancellation or lease loss the parent loop (which polls the lease
+every ~50 ms) calls `proc.kill()` on the child, even if it is blocked inside a
+browser call.
+
+**Fencing is not stopping.** A fencing token only removes a stale worker's
+right to write task state. It does not stop, undo or recall an external action
+that was already sent or is being performed by another process. Force-killing
+the handler child stops the local handler; the remote effect and any
+grandchild processes it spawned (for example a browser subprocess) are outside
+CrashFlow's control. That is exactly why non-idempotent actions must use the
+marker/`unknown`/verification pattern of §6:
+
+* kill during an open marker → task parks `unknown`, never retried;
+* kill after `end_uncertain_effect` → marker closed, retry is safe because the
+  handler already knows the outcome (its checkpoint/verification handles it).
+
+Limits of force-stop, stated honestly:
+
+* `proc.kill()` kills the direct child only; it does not kill grandchildren.
+  The handler (agent) is responsible for not leaking subprocesses it spawns.
+* If the **worker process itself** is hard-killed (`SIGKILL` / `os._exit`), the
+  isolated child is orphaned; it terminates on its next RPC/`ctx.check()` when
+  the pipe is gone, but a child that never checks may linger until the OS or
+  service manager cleans it up. CrashFlow does not install job objects or
+  process groups.
+* In-process handlers remain cooperative only.
+
+---
+
+## 10. Privacy rules for handlers
+
+CrashFlow persists task payloads, checkpoints, approval details, uncertain
+effect details, error strings and results in its database and error strings in
+the event log. Therefore:
+
+* Never put passwords, API keys, cookies, session tokens, personal data or
+  private links into `payload`, `ctx.state`/`save_state`, approval `details`,
+  uncertain-effect `details`, exception messages or results.
+* Only opaque local credentials typed by the agent itself (e.g. WebHands
+  `type_secret`) may touch secret values; secret values must never be sent to
+  CrashFlow.
+* Event log entries contain only names, states, counts and error strings —
+  never checkpoint contents, approval details or uncertain-effect details. Tests
+  pin this with a canary string.
+* Approval details and effect details are visible via `status --task` to the
+  local operator; keep them to non-sensitive descriptors such as the action
+  name and a fake/redacted target.
+* Use fake data in tests; do not connect real accounts until the agent's own
+  security tests pass.
+* Protect the SQLite file like any local state file; it is not encrypted.
+
+---
+
+## 11. Integration test coverage
+
+The suite simulates a browser agent against a tiny non-idempotent SQLite "site"
+that inserts a new row on every publish (`tests/agent_handlers.py`):
+
+| Test file | Covers |
+| --- | --- |
+| `tests/test_checkpoints_approvals.py` | checkpoint fencing/restore/cleanup, retry resume, approval pause/approve/deny/cancel, privacy canary in events |
+| `tests/test_uncertain_effects.py` | fail/timeout/reclaim/release with open marker → `unknown`, no retries, resolve succeeded/failed/retry, `UncertainOutcome`, cleared marker retries normally |
+| `tests/test_isolated_handlers.py` | real child processes: happy path, noisy stdout, proxied external calls, timeout/cancel/lease-loss force kill, approval pause/resume, crash after publish, checkpoint resume after crash |
+| `tests/test_agent_integration.py` | CLI end-to-end with worker processes hard-killed mid-publish and mid-page-walk, reaper parking `unknown`, approval round-trip and denial, resolve outcomes |
+
+All four files run in the default CI test step (they are deliberately not
+marked `crash`), and use fake data only.
+
+---
+
+## 12. Versioning and compatibility
+
+* Storage schema is version 2; opening a version 1 database migrates it
+  additively in place (new tables only, no data rewrite).
+* Public symbols are exported from `crashflow/__init__.py`. `TaskStore`,
+  `Worker`, `HandlerRegistry`, `ExecutionContext` and the error classes are the
+  supported integration surface; internal modules may change before 1.0.
+* While on `0.x`, minor versions may still change the CLI and storage schema;
+  changes are recorded in [`CHANGELOG.md`](../CHANGELOG.md).

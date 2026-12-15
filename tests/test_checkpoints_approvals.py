@@ -1,0 +1,293 @@
+"""Intermediate state (checkpoints) and human approval pauses."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from crashflow.errors import TaskNotFound
+from crashflow.handlers import HandlerRegistry, default_registry
+from tests.agent_handlers import approval_publish, checkpoint_then_raise, site_count
+from tests.helpers import drain, spec
+
+# ---------------------------------------------------------------- checkpoints
+
+
+def test_checkpoint_is_fenced_and_restored_on_next_claim(store):
+    store.add_task(spec("t"))
+    first = store.claim("w1")[0]
+    assert first.checkpoint == {}
+
+    assert store.save_checkpoint("t", first.fencing_token, {"step": 1, "pages": ["a"]}) is True
+    assert store.load_checkpoint("t") == {"step": 1, "pages": ["a"]}
+
+    # A stale token cannot overwrite the current owner's state.
+    assert store.save_checkpoint("t", first.fencing_token + 1, {"step": 99}) is False
+    assert store.load_checkpoint("t") == {"step": 1, "pages": ["a"]}
+
+    assert store.release("w1", [("t", first.fencing_token)]) == 1
+    second = store.claim("w2")[0]
+    assert second.fencing_token > first.fencing_token
+    assert second.checkpoint == {"step": 1, "pages": ["a"]}
+    assert store.load_checkpoint("t") == {"step": 1, "pages": ["a"]}
+
+
+@pytest.mark.parametrize("terminal", ["succeeded", "failed", "cancelled"])
+def test_terminal_state_clears_checkpoint_and_other_handler_data(store, terminal):
+    store.add_task(spec("t", max_attempts=1))
+    claim = store.claim("w1")[0]
+    token = claim.fencing_token
+    assert store.save_checkpoint("t", token, {"canary": "TOP-SECRET-CANARY"})
+    assert store.begin_uncertain_effect("t", token, "publish", details={"canary": "x"})
+    # Events must never carry checkpoint or marker contents.
+    events_blob = json.dumps(store.events())
+    assert "TOP-SECRET-CANARY" not in events_blob
+
+    if terminal == "succeeded":
+        assert store.complete("t", token, {"ok": True})
+    elif terminal == "failed":
+        assert store.fail("t", token, "boom", permanent=True)
+    else:
+        assert store.cancel_running("t", token)
+
+    assert store.get_task("t").state == terminal
+    assert store.load_checkpoint("t") == {}
+    assert store.uncertain_effects("t") == []
+    assert store.approvals("t") == []
+    assert store.verify() == []
+    rows = store.db.query(
+        "SELECT (SELECT COUNT(*) FROM checkpoints) + (SELECT COUNT(*) FROM approvals)"
+        " + (SELECT COUNT(*) FROM uncertain_effects) AS n"
+    )[0]["n"]
+    assert rows == 0
+
+
+def test_checkpoint_survives_retryable_failure_and_resumes_handler(store, clock):
+    registry = HandlerRegistry()
+    registry.register("resume", checkpoint_then_raise)
+    store.add_task(spec("t", "resume"))
+    stats = drain(store, registry, clock=clock)
+    assert stats.completed == 1
+    row = store.get_task("t")
+    assert row.state == "succeeded"
+    assert row.result == {"state": {"attempts_seen": [1, 2]}}
+    # Finished tasks keep no intermediate state.
+    assert store.load_checkpoint("t") == {}
+    assert store.verify() == []
+
+
+def test_checkpoint_tracks_external_page_steps_across_retries(store, clock):
+    # A handler that walks pages and checkpoints each step: an ordinary failure
+    # retries from the saved position instead of starting over.
+    def walk(ctx):
+        done = int(ctx.state.get("done", 0))
+        ctx.state["done"] = done + 1
+        ctx.save_state()
+        if ctx.runs == 1:
+            from crashflow.errors import HandlerError
+
+            raise HandlerError("page timed out")
+        return {"done": ctx.state["done"]}
+
+    registry = HandlerRegistry()
+    registry.register("walk", walk)
+    store.add_task(spec("t", "walk"))
+    drain(store, registry, clock=clock)
+    row = store.get_task("t")
+    assert row.state == "succeeded"
+    assert row.result == {"done": 2}
+    assert row.attempt == 1
+
+
+def test_save_state_requires_bound_store(clock):
+    from crashflow.context import ExecutionContext, LeaseState
+    from crashflow.errors import HandlerError
+
+    ctx = ExecutionContext(
+        task_id="t",
+        task_type="x",
+        payload={},
+        attempt=0,
+        runs=1,
+        fencing_token=1,
+        idempotency_key="task:t",
+        worker_id="w",
+        lease_ms=1000,
+        lease=LeaseState("t", 1),
+        clock=clock,
+    )
+    with pytest.raises(HandlerError):
+        ctx.save_state({"a": 1})
+
+
+# ------------------------------------------------------------------ approvals
+
+
+def test_worker_pauses_for_approval_then_resumes_with_checkpoint(db, tmp_path, clock):
+    from crashflow.retry import RetryPolicy
+    from crashflow.store import TaskStore
+
+    store = TaskStore(
+        db, clock=clock, retry_policy=RetryPolicy(base_ms=100, max_ms=1_000, jitter=0.0)
+    )
+    site_db = str(tmp_path / "site.db")
+    registry = default_registry()
+    registry.register("approval", approval_publish)
+    store.add_tasks(
+        [
+            spec("post", "approval", payload={"site_db": site_db, "text": "hello fake world"}),
+            spec("after", "noop", deps=["post"]),
+        ]
+    )
+
+    stats = drain(store, registry, clock=clock)
+    assert stats.paused == 1
+    row = store.get_task("post")
+    assert row.state == "awaiting_approval"
+    assert row.owner is None
+    assert row.fencing_token is None
+    assert row.lease_expires_at is None
+    assert row.started_at is not None
+    assert store.load_checkpoint("post") == {"draft": "hello fake world", "stage": "draft"}
+    approvals = store.approvals("post")
+    assert [(a["action"], a["decision"]) for a in approvals] == [("publish", "pending")]
+    assert approvals[0]["details"] == {"text": "hello fake world"}
+    assert site_count(site_db, "hello fake world") == 0
+    # A waiting task does not keep workers polling, and its dependent is pending.
+    assert store.is_idle()
+    assert store.get_task("after").state == "pending"
+    assert store.get_task("after").pending_deps == 1
+
+    # Running a worker again while still pending approval changes nothing.
+    before_events = len(store.events(task_id="post"))
+    assert drain(store, registry, clock=clock).claimed == 0
+    assert len(store.events(task_id="post")) == before_events
+    assert site_count(site_db, "hello fake world") == 0
+
+    assert store.approve("post", "publish", reason="approved in test") is True
+    # Approving twice is a no-op.
+    assert store.approve("post", "publish") is False
+    assert store.approve("post", "other-action") is False
+    assert store.get_task("post").state == "pending"
+
+    stats = drain(store, registry, clock=clock)
+    assert stats.completed == 2
+    post = store.get_task("post")
+    assert post.state == "succeeded"
+    assert post.result == {"published": True, "draft": "hello fake world"}
+    assert store.get_task("after").state == "succeeded"
+    assert site_count(site_db, "hello fake world") == 1
+    # Terminal cleanup: no checkpoint, approval or uncertain marker survives.
+    assert store.load_checkpoint("post") == {}
+    assert store.approvals("post") == []
+    assert store.uncertain_effects("post") == []
+    assert store.verify() == []
+    kinds = [e["event"] for e in store.events(task_id="post")]
+    assert "approval_requested" in kinds
+    assert "approval_granted" in kinds
+    assert kinds.index("approval_requested") < kinds.index("succeeded")
+
+
+def test_deny_cancels_task_blocks_dependents_and_publishes_nothing(db, tmp_path, clock):
+    from crashflow.retry import RetryPolicy
+    from crashflow.store import TaskStore
+
+    store = TaskStore(
+        db, clock=clock, retry_policy=RetryPolicy(base_ms=100, max_ms=1_000, jitter=0.0)
+    )
+    site_db = str(tmp_path / "site.db")
+    registry = default_registry()
+    registry.register("approval", approval_publish)
+    store.add_tasks(
+        [
+            spec("post", "approval", payload={"site_db": site_db, "text": "fake draft"}),
+            spec("after", "noop", deps=["post"]),
+        ]
+    )
+    drain(store, registry, clock=clock)
+    assert store.get_task("post").state == "awaiting_approval"
+
+    assert store.deny("post", "publish", reason="not allowed in test") is True
+    assert store.deny("post", "publish") is False
+    post = store.get_task("post")
+    assert post.state == "cancelled"
+    assert post.error is not None and "not allowed in test" in post.error
+    assert store.get_task("after").state == "blocked"
+    assert site_count(site_db, "fake draft") == 0
+    assert store.approvals("post") == []
+    assert store.load_checkpoint("post") == {}
+    assert store.is_idle()
+    stats = drain(store, registry, clock=clock)
+    assert stats.claimed == 0
+    assert site_count(site_db, "fake draft") == 0
+    assert store.verify() == []
+
+
+def test_approve_and_deny_validate_the_task(store):
+    with pytest.raises(TaskNotFound):
+        store.approve("missing", "publish")
+    with pytest.raises(TaskNotFound):
+        store.deny("missing", "publish")
+    store.add_task(spec("plain"))
+    assert store.approve("plain", "publish") is False
+    assert store.deny("plain", "publish") is False
+
+
+def test_cancel_works_on_awaiting_approval(store):
+    store.add_task(spec("a"))
+    claim = store.claim("w1")[0]
+    assert store.request_approval("a", claim.fencing_token, "publish", details={"text": "x"})
+    assert store.get_task("a").state == "awaiting_approval"
+    assert store.cancel("a", reason="operator changed their mind") == "cancelled"
+    row = store.get_task("a")
+    assert row.state == "cancelled"
+    assert row.error == "operator changed their mind"
+    assert store.approvals("a") == []
+    assert store.verify() == []
+
+
+def test_request_approval_is_fenced(store):
+    store.add_task(spec("a"))
+    claim = store.claim("w1")[0]
+    assert not store.request_approval("a", claim.fencing_token + 5, "publish")
+    assert store.get_task("a").state == "running"
+    assert store.approvals("a") == []
+
+
+def test_verify_detects_awaiting_approval_without_request(store):
+    store.add_task(spec("a"))
+    claim = store.claim("w1")[0]
+    assert store.request_approval("a", claim.fencing_token, "publish")
+    assert store.verify() == []
+    store.db.execute("DELETE FROM approvals WHERE task_id = 'a'")
+    problems = store.verify()
+    assert any(p["kind"] == "awaiting_approval_without_request" for p in problems)
+
+
+def test_requeue_clears_handler_data(store):
+    store.add_task(spec("a"))
+    claim = store.claim("w1")[0]
+    token = claim.fencing_token
+    assert store.save_checkpoint("a", token, {"stage": "draft"})
+    assert store.request_approval("a", token, "publish")
+    assert store.approve("a", "publish")
+    store.db.execute(
+        "INSERT INTO uncertain_effects(task_id, effect, details, started_at, fencing_token)"
+        " VALUES ('a', 'publish', '{}', 1, ?)",
+        (token,),
+    )
+    assert store.requeue("a") == 1
+    assert store.load_checkpoint("a") == {}
+    assert store.approvals("a") == []
+    assert store.uncertain_effects("a") == []
+    row = store.get_task("a")
+    assert row.state == "pending"
+    assert row.attempt == 0
+    assert row.reclaims == 0
+
+
+def test_default_registry_has_no_accidental_agent_handlers():
+    names = default_registry().names()
+    assert "approval" not in names
+    assert "browser" not in names

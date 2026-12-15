@@ -28,7 +28,7 @@ from typing import TypeVar
 
 T = TypeVar("T")
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -109,6 +109,34 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE INDEX IF NOT EXISTS idx_events_task ON events(task_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_type ON events(event, seq);
+
+CREATE TABLE IF NOT EXISTS checkpoints (
+    task_id       TEXT PRIMARY KEY,
+    data          TEXT NOT NULL,
+    updated_at    INTEGER NOT NULL,
+    fencing_token INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    task_id      TEXT NOT NULL,
+    action       TEXT NOT NULL,
+    details      TEXT NOT NULL,
+    decision     TEXT NOT NULL DEFAULT 'pending',
+    reason       TEXT,
+    requested_at INTEGER NOT NULL,
+    requested_by TEXT,
+    decided_at   INTEGER,
+    PRIMARY KEY (task_id, action)
+);
+
+CREATE TABLE IF NOT EXISTS uncertain_effects (
+    task_id       TEXT NOT NULL,
+    effect        TEXT NOT NULL,
+    details       TEXT NOT NULL,
+    started_at    INTEGER NOT NULL,
+    fencing_token INTEGER NOT NULL,
+    PRIMARY KEY (task_id, effect)
+);
 """
 
 _SEED = (
@@ -215,11 +243,26 @@ class Database:
 
     def _check_schema_version(self) -> None:
         row = self.query_one("SELECT value FROM meta WHERE key = 'schema_version'")
-        if row is None or int(row["value"]) != SCHEMA_VERSION:
-            found = None if row is None else row["value"]
-            raise RuntimeError(
-                f"database {self.path} has schema_version={found}, expected {SCHEMA_VERSION}"
+        found = None if row is None else int(row["value"])
+        if found == SCHEMA_VERSION:
+            return
+        # Migrations are additive: initialize() has already created any new
+        # tables with CREATE TABLE IF NOT EXISTS, so an older database only
+        # needs its recorded version bumped. A newer database is never touched.
+        if found is not None and 0 < found < SCHEMA_VERSION:
+            self.write(
+                lambda conn: conn.execute(
+                    "UPDATE meta SET value = ? WHERE key = 'schema_version'"
+                    " AND CAST(value AS INTEGER) < ?",
+                    (str(SCHEMA_VERSION), SCHEMA_VERSION),
+                )
             )
+            row = self.query_one("SELECT value FROM meta WHERE key = 'schema_version'")
+            if row is not None and int(row["value"]) == SCHEMA_VERSION:
+                return
+        raise RuntimeError(
+            f"database {self.path} has schema_version={found}, expected {SCHEMA_VERSION}"
+        )
 
     # ------------------------------------------------------------- transactions
 

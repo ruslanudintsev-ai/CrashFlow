@@ -4,6 +4,43 @@ All notable changes to CrashFlow are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/); pre-1.0 releases may still change
 the CLI and storage schema between minor versions.
 
+## [Unreleased]
+
+Agent integration foundation: CrashFlow remains a generic engine with no
+dependency on WebHands, browsers or LLMs, but now exposes the primitives an
+independent AI agent needs to perform non-idempotent actions safely.
+
+### Added
+
+- **Durable checkpoints** (`ctx.state`, `ctx.save_state()`): fenced
+  intermediate state stored in the new `checkpoints` table, restored on the
+  next claim after retries, crash reclaims, approval resumes and unknown
+  resolution; cleared on terminal states, denial, cancel and `requeue`.
+- **Uncertain external outcomes**: `ctx.begin_uncertain_effect` /
+  `ctx.end_uncertain_effect`, `UncertainOutcome`, the `unknown` task state and
+  `resolve_unknown` (`succeeded` / `failed` / `retry`, CLI `resolve`). An open
+  marker at fail, timeout, lease expiry or release parks the task as `unknown`
+  with no automatic retry instead of repeating a non-idempotent action.
+- **Human approval pauses**: `ctx.require_approval`, `ApprovalPending`,
+  `ApprovalDenied`, the `awaiting_approval` state, `store.approve`/`deny`
+  (CLI `approve`/`deny`). Waiting tasks hold no lease and no worker slot;
+  approval resumes with the checkpoint, denial cancels and blocks dependents.
+- **Process-isolated handlers**: `HandlerRegistry.register_isolated` and
+  `crashflow run --isolated-handler TYPE=module:function` run handlers in a
+  child process (`crashflow.isolate`) and force-kill them on timeout,
+  cancellation or lease loss. Fencing still only guards task-state writes;
+  external actions are handled by markers and verification.
+- Schema v2 additive migration (v1 databases upgrade in place); `verify()`
+  checks `awaiting_approval_without_request` and `stale_lease`; CLI
+  `status --task` reports checkpoint presence, approvals and uncertain effects;
+  public exports in `crashflow/__init__.py`.
+- Privacy: event log stores effect/action names only and never checkpoint,
+  approval or effect details; terminal transitions clear all handler data.
+- [`docs/INTEGRATION.md`](docs/INTEGRATION.md): stable integration interface,
+  responsibility split, examples, guarantees, limitations and privacy rules.
+- 49 new tests (350 total) including a simulated non-idempotent browser agent
+  with real process kills, orphan/force-kill checks and CLI round trips.
+
 ## [0.1.0-alpha] - 2026-12-15
 
 First public alpha release. Published to PyPI as

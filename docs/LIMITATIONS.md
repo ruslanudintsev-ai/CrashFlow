@@ -124,7 +124,52 @@ this to check that no confirmed operation is applied twice.
 
 ---
 
-## 5. What has *not* been tested
+## 5. AI-agent integration limits
+
+These apply when CrashFlow drives an external agent such as a browser agent
+(see [`INTEGRATION.md`](INTEGRATION.md)) that performs non-idempotent actions
+on systems CrashFlow does not control.
+
+* **`unknown` is parked, not solved.** When an external action was in flight
+  and the worker died, timed out, released, or the handler raised, the task is
+  moved to `unknown` and no worker claims it again. CrashFlow cannot determine
+  whether the action happened; a human or reconciliation code must inspect the
+  external system and call `resolve_unknown` with `succeeded`, `failed` or
+  `retry`. Until then the task and its dependents wait.
+* **Fencing is not stopping.** A fencing token prevents a stale worker from
+  writing task state; it does not stop, recall or undo an external action that
+  was already sent. Force-killing an isolated handler child stops the local
+  process, not remote effects or grandchild processes the handler spawned.
+* **In-process handlers can only be stopped cooperatively.** A thread blocked
+  in a browser or network call ignores cancellation until it returns; its late
+  result is fenced out, but the work is wasted. Use `register_isolated` /
+  `--isolated-handler` when real process termination is required.
+* **Force-stop limits.** `proc.kill()` targets the direct child process only
+  (no job objects or process groups). If the worker itself is hard-killed, the
+  isolated child is orphaned and exits at its next pipe write/`ctx.check()`, or
+  lingers if it never checks and the OS does not clean it up.
+* **Checkpoints are hints, not proof.** A checkpoint records what the handler
+  saved; after a crash the handler must still verify external state before
+  trusting it or repeating a non-idempotent action.
+* **`PermanentError` clears markers.** Raising it while an external action may
+  still have happened discards the reconciliation marker and fails the task.
+  Handlers must only raise it when the outcome is definitively known to be
+  without uncertain side effects.
+* **Approval decisions are only as good as the operator.** CrashFlow enforces
+  that `awaiting_approval` tasks do not run until approved and that denials
+  cancel them, but it cannot verify that the approver checked the external
+  state first.
+* **No encryption at rest.** Payloads, checkpoints, approval details and
+  uncertain-effect details are stored as plain JSON in the SQLite file and are
+  visible via `status --task`. Do not store secrets or personal data in them.
+* **Resolved `retry` keeps the checkpoint and approvals** and does not reset
+  the attempt counter; it makes the task immediately claimable again. If the
+  external state changed, the handler's own verification is the only guard
+  against a duplicate.
+
+---
+
+## 6. What has *not* been tested
 
 * Behaviour on a network filesystem, or with the database on a different host
   than the workers.
@@ -133,14 +178,22 @@ this to check that no confirmed operation is applied twice.
   JSON text in a row.
 * SQLite versions other than the one bundled with Python 3.12 on the
   development machine.
+* A real browser or LLM agent. The integration tests simulate a non-idempotent
+  site with SQLite and cover crash, hang, approval and checkpoint scenarios;
+  isolated-handler tests cover real child kills and orphan cleanup on Windows
+  and POSIX, but not killing browser grandchildren.
+* Cleaning an orphaned isolated child when the worker process itself is
+  SIGKILLed and the child never calls the context again.
 
 ---
 
-## 6. Summary of the honest claim
+## 7. Summary of the honest claim
 
 > CrashFlow executes every submitted task to a terminal state exactly once
 > *as a task*, even under arbitrary process kills, and never re-applies a
 > confirmed external operation **provided the receiver honours R1–R5 above**.
 > Without those receiver guarantees, external effects are at-least-once, and
 > duplicates are possible in the window between committing an effect and
-> recording its result.
+> recording its result. For non-idempotent actions CrashFlow parks the task in
+> `unknown` instead of retrying blindly, and leaves reconciliation to an
+> operator.

@@ -10,6 +10,8 @@ from enum import StrEnum
 class TaskState(StrEnum):
     PENDING = "pending"
     RUNNING = "running"
+    AWAITING_APPROVAL = "awaiting_approval"
+    UNKNOWN = "unknown"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     CANCELLED = "cancelled"
@@ -149,6 +151,7 @@ class ClaimedTask:
     idempotency_key: str
     priority: int
     timeout_ms: int | None = None
+    checkpoint: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

@@ -47,6 +47,26 @@ class HandlerError(CrashFlowError):
     """A handler reported a failure that should count against the retry budget."""
 
 
+class ApprovalPending(CrashFlowError):
+    """The handler paused for human approval; the task is now ``awaiting_approval``."""
+
+    def __init__(self, action: str) -> None:
+        self.action = action
+        super().__init__(f"approval required for {action!r}")
+
+
+class ApprovalDenied(TaskCancelled):
+    """Human approval was refused; the task must stop and not retry."""
+
+
+class UncertainOutcome(CrashFlowError):
+    """The outcome of an external action is unknown; the task must not be retried blindly."""
+
+    def __init__(self, reason: str, details: dict | None = None) -> None:
+        self.details = dict(details) if details else {}
+        super().__init__(reason)
+
+
 class RetryableError(HandlerError):
     """A failure that should be retried even though it is not a generic exception."""
 

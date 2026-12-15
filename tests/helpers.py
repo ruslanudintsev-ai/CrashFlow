@@ -142,3 +142,22 @@ def terminate(process: subprocess.Popen, *, timeout: float = 10.0) -> None:
     except subprocess.TimeoutExpired:  # pragma: no cover - stubborn process
         process.kill()
         process.wait(timeout=timeout)
+
+
+def pid_alive(pid: int) -> bool:
+    """Cross-platform check whether an OS process id is still running."""
+    if sys.platform == "win32":
+        result = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        return str(pid) in result.stdout
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # pragma: no cover - belongs to another user
+        return True
+    return True

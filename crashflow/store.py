@@ -112,6 +112,55 @@ class TaskStore:
             ),
         )
 
+    # ------------------------------------------------------------------ helpers
+
+    def _clear_task_data(self, conn: sqlite3.Connection, task_id: str) -> None:
+        """Drop handler data once a task reaches a terminal outcome (or is reset).
+
+        Checkpoints, approval records and uncertain-effect markers are the only
+        places user payload-like data is kept beyond the task row itself; not
+        retaining them for finished tasks is both hygiene and the privacy rule
+        documented in ``docs/INTEGRATION.md``.
+        """
+        conn.execute("DELETE FROM checkpoints WHERE task_id = ?", (task_id,))
+        conn.execute("DELETE FROM approvals WHERE task_id = ?", (task_id,))
+        conn.execute("DELETE FROM uncertain_effects WHERE task_id = ?", (task_id,))
+
+    def _unresolved_effects(self, conn: sqlite3.Connection, task_id: str) -> list[str]:
+        return [
+            row["effect"]
+            for row in conn.execute(
+                "SELECT effect FROM uncertain_effects WHERE task_id = ? ORDER BY effect",
+                (task_id,),
+            )
+        ]
+
+    def _park_unknown(
+        self,
+        conn: sqlite3.Connection,
+        now: int,
+        task_id: str,
+        fencing_token: int,
+        error: str,
+        *,
+        worker_id: str | None = None,
+        detail: dict | None = None,
+    ) -> bool:
+        """Move a running task to ``unknown`` without scheduling a retry."""
+        cur = conn.execute(
+            "UPDATE tasks SET state = 'unknown', error = ?, updated_at = ?, owner = NULL,"
+            " lease_expires_at = NULL, fencing_token = NULL, next_run_at = 0"
+            " WHERE id = ? AND state = 'running' AND fencing_token = ?",
+            (error, now, task_id, fencing_token),
+        )
+        if cur.rowcount == 0:
+            return False
+        payload = {"reason": error}
+        if detail:
+            payload.update(detail)
+        self._event(conn, now, "outcome_unknown", task_id, worker_id, fencing_token, None, payload)
+        return True
+
     # ------------------------------------------------------------------ writes
 
     def add_task(self, spec: TaskSpec) -> bool:
@@ -416,13 +465,15 @@ class TaskStore:
 
         def body(conn: sqlite3.Connection) -> list[ClaimedTask]:
             rows = conn.execute(
-                "SELECT id, type, payload, attempt, runs, priority, lease_ms, timeout_ms,"
-                " idempotency_key FROM tasks"
-                " WHERE state = 'pending' AND pending_deps = 0"
-                "   AND next_run_at <= :now AND cancel_requested = 0"
-                + type_clause
-                + " ORDER BY (priority + CAST((:now - created_at) / :aging AS INTEGER)) DESC,"
-                "   created_at ASC, id ASC"
+                "SELECT tasks.id, tasks.type, tasks.payload, tasks.attempt, tasks.runs,"
+                " tasks.priority, tasks.lease_ms, tasks.timeout_ms, tasks.idempotency_key,"
+                " c.data AS checkpoint"
+                " FROM tasks LEFT JOIN checkpoints c ON c.task_id = tasks.id"
+                " WHERE tasks.state = 'pending' AND tasks.pending_deps = 0"
+                "   AND tasks.next_run_at <= :now AND tasks.cancel_requested = 0"
+                + type_clause.replace("type IN", "tasks.type IN")
+                + " ORDER BY (tasks.priority + CAST((:now - tasks.created_at) / :aging AS INTEGER))"
+                "   DESC, tasks.created_at ASC, tasks.id ASC"
                 " LIMIT :limit",
                 params,
             ).fetchall()
@@ -473,6 +524,7 @@ class TaskStore:
                         idempotency_key=row["idempotency_key"],
                         priority=row["priority"],
                         timeout_ms=row["timeout_ms"],
+                        checkpoint=json.loads(row["checkpoint"]) if row["checkpoint"] else {},
                     )
                 )
                 self._event(
@@ -597,6 +649,7 @@ class TaskStore:
                     conn, now, "cancelled", task_id, worker_id, fencing_token, None,
                     {"reason": "cancelled after the handler returned"},
                 )
+                self._clear_task_data(conn, task_id)
                 self._block_dependents(conn, now, task_id, f"dependency {task_id!r} cancelled")
                 return False
             cur = conn.execute(
@@ -620,6 +673,7 @@ class TaskStore:
                 )
                 return False
             self._event(conn, now, "succeeded", task_id, worker_id, fencing_token, None, None)
+            self._clear_task_data(conn, task_id)
             self._unblock_dependents(conn, now, task_id)
             return True
 
@@ -683,7 +737,24 @@ class TaskStore:
                     conn, now, "cancelled", task_id, worker_id, fencing_token, None,
                     {"reason": "cancelled while failing", "error": error},
                 )
+                self._clear_task_data(conn, task_id)
                 self._block_dependents(conn, now, task_id, f"dependency {task_id!r} cancelled")
+                return True
+            effects = self._unresolved_effects(conn, task_id)
+            if not permanent and effects:
+                # The handler failed while a non-idempotent external action was
+                # still marked as in flight. Retrying blindly could repeat it,
+                # so the task is parked for reconciliation instead.
+                message = f"{error} (external effect outcome unknown: {', '.join(effects)})"
+                self._park_unknown(
+                    conn,
+                    now,
+                    task_id,
+                    fencing_token,
+                    message,
+                    worker_id=worker_id,
+                    detail={"error": error, "effects": effects},
+                )
                 return True
             attempt = row["attempt"] + 1
             if permanent or attempt >= row["max_attempts"]:
@@ -706,6 +777,7 @@ class TaskStore:
                     attempt,
                     {"error": error, "permanent": permanent},
                 )
+                self._clear_task_data(conn, task_id)
                 self._block_dependents(conn, now, task_id, f"dependency {task_id!r} failed")
                 return True
 
@@ -753,6 +825,7 @@ class TaskStore:
                 )
                 return False
             self._event(conn, now, "cancelled", task_id, worker_id, fencing_token, None, None)
+            self._clear_task_data(conn, task_id)
             self._block_dependents(conn, now, task_id, f"dependency {task_id!r} cancelled")
             return True
 
@@ -772,6 +845,48 @@ class TaskStore:
         def body(conn: sqlite3.Connection) -> int:
             released = 0
             for task_id, token in leases:
+                row = conn.execute(
+                    "SELECT cancel_requested FROM tasks"
+                    " WHERE id = ? AND state = 'running' AND owner = ? AND fencing_token = ?",
+                    (task_id, worker_id, token),
+                ).fetchone()
+                if row is None:
+                    continue
+                if row["cancel_requested"]:
+                    cur = conn.execute(
+                        "UPDATE tasks SET state = 'cancelled', error = 'cancelled',"
+                        " finished_at = ?, updated_at = ?, owner = NULL,"
+                        " lease_expires_at = NULL, fencing_token = NULL"
+                        " WHERE id = ? AND fencing_token = ? AND state = 'running'"
+                        "   AND owner = ? AND cancel_requested = 1",
+                        (now, now, task_id, token, worker_id),
+                    )
+                    if cur.rowcount == 1:
+                        self._event(
+                            conn, now, "cancelled", task_id, worker_id, token, None,
+                            {"reason": "cancelled during shutdown"},
+                        )
+                        self._clear_task_data(conn, task_id)
+                        self._block_dependents(
+                            conn, now, task_id, f"dependency {task_id!r} cancelled"
+                        )
+                    continue
+                effects = self._unresolved_effects(conn, task_id)
+                if effects:
+                    # The worker was shut down while a non-idempotent action
+                    # was in flight. Returning the task to pending would let the
+                    # next worker repeat it blindly.
+                    self._park_unknown(
+                        conn,
+                        now,
+                        task_id,
+                        token,
+                        "worker stopped while external effect outcome was unknown: "
+                        + ", ".join(effects),
+                        worker_id=worker_id,
+                        detail={"effects": effects, "reason": "released"},
+                    )
+                    continue
                 cur = conn.execute(
                     "UPDATE tasks SET state = 'pending', owner = NULL, fencing_token = NULL,"
                     " lease_expires_at = NULL, next_run_at = ?, updated_at = ?"
@@ -784,21 +899,6 @@ class TaskStore:
                     self._event(
                         conn, now, "released", task_id, worker_id, token, None, None
                     )
-                    continue
-                cur = conn.execute(
-                    "UPDATE tasks SET state = 'cancelled', error = 'cancelled',"
-                    " finished_at = ?, updated_at = ?, owner = NULL,"
-                    " lease_expires_at = NULL, fencing_token = NULL"
-                    " WHERE id = ? AND fencing_token = ? AND state = 'running' AND owner = ?"
-                    "   AND cancel_requested = 1",
-                    (now, now, task_id, token, worker_id),
-                )
-                if cur.rowcount == 1:
-                    self._event(
-                        conn, now, "cancelled", task_id, worker_id, token, None,
-                        {"reason": "cancelled during shutdown"},
-                    )
-                    self._block_dependents(conn, now, task_id, f"dependency {task_id!r} cancelled")
             return released
 
         return self.db.write(body)
@@ -849,9 +949,30 @@ class TaskStore:
                         self._event(
                             conn, now, "cancelled", task_id, None, token, None, "on reclaim"
                         )
+                        self._clear_task_data(conn, task_id)
                         self._block_dependents(
                             conn, now, task_id, f"dependency {task_id!r} cancelled"
                         )
+                    continue
+                effects = self._unresolved_effects(conn, task_id)
+                if effects:
+                    # The owner died while a non-idempotent action was marked in
+                    # flight. The action may or may not have happened: park the
+                    # task for reconciliation instead of retrying it.
+                    if self._park_unknown(
+                        conn,
+                        now,
+                        task_id,
+                        token,
+                        "lease expired while external effect outcome was unknown: "
+                        + ", ".join(effects),
+                        detail={
+                            "effects": effects,
+                            "reclaims": row["reclaims"] + 1,
+                            "reason": "lease_expired",
+                        },
+                    ):
+                        reclaimed += 1
                     continue
                 if row["reclaims"] + 1 > row["max_reclaims"]:
                     cur = conn.execute(
@@ -874,6 +995,7 @@ class TaskStore:
                             row["attempt"],
                             {"error": "lease expired too many times"},
                         )
+                        self._clear_task_data(conn, task_id)
                         self._block_dependents(
                             conn, now, task_id, f"dependency {task_id!r} failed"
                         )
@@ -898,6 +1020,439 @@ class TaskStore:
                         {"reclaims": row["reclaims"] + 1},
                     )
             return reclaimed
+
+        return self.db.write(body)
+
+    # ------------------------------------- handler state, approvals, uncertainty
+
+    def save_checkpoint(
+        self,
+        task_id: str,
+        fencing_token: int,
+        state: Any,
+        *,
+        worker_id: str | None = None,
+    ) -> bool:
+        """Persist intermediate handler state for the current lease.
+
+        Fenced by ``fencing_token`` and only allowed while the task is running,
+        so a worker that lost its lease cannot overwrite the state of the worker
+        that replaced it. The payload is stored verbatim and is never written to
+        the event log.
+        """
+        now = self.clock.now_ms()
+        data = _json(state)
+
+        def body(conn: sqlite3.Connection) -> bool:
+            cur = conn.execute(
+                "UPDATE tasks SET updated_at = ?"
+                " WHERE id = ? AND state = 'running' AND fencing_token = ?",
+                (now, task_id, fencing_token),
+            )
+            if cur.rowcount == 0:
+                self._event(
+                    conn,
+                    now,
+                    "checkpoint_fenced_out",
+                    task_id,
+                    worker_id,
+                    fencing_token,
+                    None,
+                    None,
+                )
+                return False
+            conn.execute(
+                "INSERT INTO checkpoints(task_id, data, updated_at, fencing_token)"
+                " VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(task_id) DO UPDATE SET data = excluded.data,"
+                " updated_at = excluded.updated_at, fencing_token = excluded.fencing_token",
+                (task_id, data, now, fencing_token),
+            )
+            return True
+
+        return self.db.write(body)
+
+    def load_checkpoint(self, task_id: str) -> dict:
+        """Return the stored checkpoint for a task, or ``{}`` when there is none."""
+        row = self.db.query_one("SELECT data FROM checkpoints WHERE task_id = ?", (task_id,))
+        if row is None:
+            return {}
+        return json.loads(row["data"])
+
+    def begin_uncertain_effect(
+        self,
+        task_id: str,
+        fencing_token: int,
+        effect: str,
+        *,
+        details: dict | None = None,
+        worker_id: str | None = None,
+    ) -> bool:
+        """Record that a non-idempotent external action is about to be attempted.
+
+        Until the matching :meth:`end_uncertain_effect` lands, any loss of this
+        lease (crash, timeout, shutdown, heartbeat loss) parks the task in
+        ``unknown`` instead of retrying it: the action may already have had an
+        external effect that CrashFlow cannot undo or detect on its own.
+        """
+        now = self.clock.now_ms()
+        if not effect:
+            raise ValueError("effect name must be non-empty")
+
+        def body(conn: sqlite3.Connection) -> bool:
+            row = conn.execute(
+                "SELECT 1 FROM tasks WHERE id = ? AND state = 'running'"
+                " AND fencing_token = ?",
+                (task_id, fencing_token),
+            ).fetchone()
+            if row is None:
+                self._event(
+                    conn,
+                    now,
+                    "uncertain_effect_fenced_out",
+                    task_id,
+                    worker_id,
+                    fencing_token,
+                    None,
+                    {"effect": effect, "phase": "begin"},
+                )
+                return False
+            conn.execute(
+                "INSERT INTO uncertain_effects(task_id, effect, details, started_at,"
+                " fencing_token) VALUES (?, ?, ?, ?, ?)"
+                " ON CONFLICT(task_id, effect) DO UPDATE SET details = excluded.details,"
+                " started_at = excluded.started_at, fencing_token = excluded.fencing_token",
+                (task_id, effect, _json(details or {}), now, fencing_token),
+            )
+            self._event(
+                conn,
+                now,
+                "uncertain_effect_begin",
+                task_id,
+                worker_id,
+                fencing_token,
+                None,
+                {"effect": effect},
+            )
+            return True
+
+        return self.db.write(body)
+
+    def end_uncertain_effect(
+        self,
+        task_id: str,
+        fencing_token: int,
+        effect: str,
+        *,
+        worker_id: str | None = None,
+    ) -> bool:
+        """Clear the in-flight marker once the external outcome is known."""
+        now = self.clock.now_ms()
+
+        def body(conn: sqlite3.Connection) -> bool:
+            row = conn.execute(
+                "SELECT 1 FROM tasks WHERE id = ? AND state = 'running'"
+                " AND fencing_token = ?",
+                (task_id, fencing_token),
+            ).fetchone()
+            if row is None:
+                self._event(
+                    conn,
+                    now,
+                    "uncertain_effect_fenced_out",
+                    task_id,
+                    worker_id,
+                    fencing_token,
+                    None,
+                    {"effect": effect, "phase": "end"},
+                )
+                return False
+            cur = conn.execute(
+                "DELETE FROM uncertain_effects WHERE task_id = ? AND effect = ?",
+                (task_id, effect),
+            )
+            if cur.rowcount:
+                self._event(
+                    conn,
+                    now,
+                    "uncertain_effect_end",
+                    task_id,
+                    worker_id,
+                    fencing_token,
+                    None,
+                    {"effect": effect},
+                )
+            return True
+
+        return self.db.write(body)
+
+    def uncertain_effects(self, task_id: str) -> list[dict]:
+        """List the external effects whose outcome is still unresolved."""
+        return [
+            {
+                "effect": row["effect"],
+                "details": json.loads(row["details"]) if row["details"] else {},
+                "started_at": row["started_at"],
+                "fencing_token": row["fencing_token"],
+            }
+            for row in self.db.query(
+                "SELECT effect, details, started_at, fencing_token FROM uncertain_effects"
+                " WHERE task_id = ? ORDER BY effect",
+                (task_id,),
+            )
+        ]
+
+    def approval_decision(self, task_id: str, action: str) -> str | None:
+        row = self.db.query_one(
+            "SELECT decision FROM approvals WHERE task_id = ? AND action = ?",
+            (task_id, action),
+        )
+        return None if row is None else row["decision"]
+
+    def request_approval(
+        self,
+        task_id: str,
+        fencing_token: int,
+        action: str,
+        *,
+        details: dict | None = None,
+        requested_by: str | None = None,
+        worker_id: str | None = None,
+    ) -> bool:
+        """Park a running task in ``awaiting_approval`` until a human decides.
+
+        The lease is released at the same time, so the worker slot is free while
+        the task waits. Resuming creates a brand-new lease and fencing token.
+        """
+        now = self.clock.now_ms()
+        if not action:
+            raise ValueError("approval action must be non-empty")
+
+        def body(conn: sqlite3.Connection) -> bool:
+            row = conn.execute(
+                "SELECT state, fencing_token, attempt FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is None or row["state"] != "running" or row["fencing_token"] != fencing_token:
+                self._event(
+                    conn,
+                    now,
+                    "approval_fenced_out",
+                    task_id,
+                    worker_id,
+                    fencing_token,
+                    None,
+                    {"action": action},
+                )
+                return False
+            cur = conn.execute(
+                "UPDATE tasks SET state = 'awaiting_approval', updated_at = ?, owner = NULL,"
+                " lease_expires_at = NULL, fencing_token = NULL, next_run_at = 0"
+                " WHERE id = ? AND state = 'running' AND fencing_token = ?",
+                (now, task_id, fencing_token),
+            )
+            if cur.rowcount == 0:  # pragma: no cover - defensive
+                return False
+            conn.execute(
+                "INSERT INTO approvals(task_id, action, details, decision, requested_at,"
+                " requested_by) VALUES (?, ?, ?, 'pending', ?, ?)"
+                " ON CONFLICT(task_id, action) DO UPDATE SET"
+                "  details = CASE WHEN approvals.decision = 'pending'"
+                "    THEN excluded.details ELSE approvals.details END,"
+                "  requested_at = CASE WHEN approvals.decision = 'pending'"
+                "    THEN excluded.requested_at ELSE approvals.requested_at END",
+                (task_id, action, _json(details or {}), now, requested_by),
+            )
+            self._event(
+                conn,
+                now,
+                "approval_requested",
+                task_id,
+                worker_id,
+                fencing_token,
+                row["attempt"],
+                {"action": action},
+            )
+            return True
+
+        return self.db.write(body)
+
+    def approvals(self, task_id: str) -> list[dict]:
+        return [
+            {
+                "task_id": row["task_id"],
+                "action": row["action"],
+                "details": json.loads(row["details"]) if row["details"] else {},
+                "decision": row["decision"],
+                "reason": row["reason"],
+                "requested_at": row["requested_at"],
+                "requested_by": row["requested_by"],
+                "decided_at": row["decided_at"],
+            }
+            for row in self.db.query(
+                "SELECT * FROM approvals WHERE task_id = ? ORDER BY action", (task_id,)
+            )
+        ]
+
+    def approve(self, task_id: str, action: str, *, reason: str | None = None) -> bool:
+        """Approve a pending request and make the task runnable again."""
+        now = self.clock.now_ms()
+
+        def body(conn: sqlite3.Connection) -> bool:
+            if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() is None:
+                raise TaskNotFound(task_id)
+            cur = conn.execute(
+                "UPDATE approvals SET decision = 'approved', reason = ?, decided_at = ?"
+                " WHERE task_id = ? AND action = ? AND decision = 'pending'",
+                (reason, now, task_id, action),
+            )
+            if cur.rowcount == 0:
+                return False
+            updated = conn.execute(
+                "UPDATE tasks SET state = 'pending', error = NULL, next_run_at = ?,"
+                " updated_at = ? WHERE id = ? AND state = 'awaiting_approval'",
+                (now, now, task_id),
+            )
+            if updated.rowcount == 0:
+                return False
+            self._event(
+                conn,
+                now,
+                "approval_granted",
+                task_id,
+                None,
+                None,
+                None,
+                {"action": action, "reason": reason},
+            )
+            return True
+
+        return self.db.write(body)
+
+    def deny(self, task_id: str, action: str, *, reason: str | None = None) -> bool:
+        """Refuse a pending request: the task is cancelled, never retried."""
+        now = self.clock.now_ms()
+
+        def body(conn: sqlite3.Connection) -> bool:
+            if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() is None:
+                raise TaskNotFound(task_id)
+            cur = conn.execute(
+                "UPDATE approvals SET decision = 'denied', reason = ?, decided_at = ?"
+                " WHERE task_id = ? AND action = ? AND decision = 'pending'",
+                (reason, now, task_id, action),
+            )
+            if cur.rowcount == 0:
+                return False
+            message = f"approval denied for {action!r}"
+            if reason:
+                message = f"{message}: {reason}"
+            updated = conn.execute(
+                "UPDATE tasks SET state = 'cancelled', error = ?, finished_at = ?,"
+                " updated_at = ? WHERE id = ? AND state = 'awaiting_approval'",
+                (message, now, now, task_id),
+            )
+            if updated.rowcount == 0:
+                return False
+            self._event(
+                conn,
+                now,
+                "approval_denied",
+                task_id,
+                None,
+                None,
+                None,
+                {"action": action, "reason": reason},
+            )
+            self._clear_task_data(conn, task_id)
+            self._block_dependents(conn, now, task_id, f"dependency {task_id!r} cancelled")
+            return True
+
+        return self.db.write(body)
+
+    def mark_unknown(
+        self,
+        task_id: str,
+        fencing_token: int,
+        reason: str,
+        *,
+        worker_id: str | None = None,
+        details: dict | None = None,
+    ) -> bool:
+        """Park a running task as ``unknown`` after an unverifiable external action."""
+        now = self.clock.now_ms()
+
+        def body(conn: sqlite3.Connection) -> bool:
+            return self._park_unknown(
+                conn,
+                now,
+                task_id,
+                fencing_token,
+                reason,
+                worker_id=worker_id,
+                detail=details,
+            )
+
+        return self.db.write(body)
+
+    def resolve_unknown(
+        self,
+        task_id: str,
+        *,
+        outcome: str,
+        result: Any = None,
+        reason: str | None = None,
+    ) -> str:
+        """Apply a human (or reconciliation job) decision to an ``unknown`` task.
+
+        ``outcome`` is ``succeeded`` (the action did happen; optionally store the
+        verified result), ``failed`` (it did not happen and must not be retried)
+        or ``retry`` (it is safe to run the task again from its checkpoint).
+        """
+        if outcome not in {"succeeded", "failed", "retry"}:
+            raise ValueError("outcome must be one of succeeded|failed|retry")
+        now = self.clock.now_ms()
+
+        def body(conn: sqlite3.Connection) -> str:
+            row = conn.execute("SELECT state FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is None:
+                raise TaskNotFound(task_id)
+            if row["state"] != "unknown":
+                raise InvalidTask(
+                    f"task {task_id!r} is in state {row['state']!r}, not 'unknown'"
+                )
+            detail = {"outcome": outcome, "reason": reason}
+            if outcome == "succeeded":
+                conn.execute(
+                    "UPDATE tasks SET state = 'succeeded', result = ?, error = NULL,"
+                    " finished_at = ?, updated_at = ? WHERE id = ? AND state = 'unknown'",
+                    (_json(result), now, now, task_id),
+                )
+                self._event(conn, now, "resolved", task_id, None, None, None, detail)
+                self._clear_task_data(conn, task_id)
+                self._unblock_dependents(conn, now, task_id)
+                return "succeeded"
+            if outcome == "failed":
+                message = reason or "resolved as failed after unknown external outcome"
+                conn.execute(
+                    "UPDATE tasks SET state = 'failed', error = ?, finished_at = ?,"
+                    " updated_at = ? WHERE id = ? AND state = 'unknown'",
+                    (message, now, now, task_id),
+                )
+                self._event(conn, now, "resolved", task_id, None, None, None, detail)
+                self._clear_task_data(conn, task_id)
+                self._block_dependents(conn, now, task_id, f"dependency {task_id!r} failed")
+                return "failed"
+            # retry: the operator confirmed the external action did not happen
+            # (or is safe to repeat). Drop the uncertainty markers so the next
+            # attempt is allowed to run, but keep the checkpoint and approvals.
+            conn.execute("DELETE FROM uncertain_effects WHERE task_id = ?", (task_id,))
+            conn.execute(
+                "UPDATE tasks SET state = 'pending', next_run_at = ?, updated_at = ?"
+                " WHERE id = ? AND state = 'unknown'",
+                (now, now, task_id),
+            )
+            self._event(conn, now, "resolved", task_id, None, None, None, detail)
+            return "pending"
 
         return self.db.write(body)
 
@@ -938,11 +1493,13 @@ class TaskStore:
                     "UPDATE tasks SET state = 'cancelled', error = ?, finished_at = ?,"
                     " updated_at = ?, owner = NULL, lease_expires_at = NULL,"
                     " fencing_token = NULL"
-                    " WHERE id = ? AND state IN ('pending', 'blocked', 'failed')",
+                    " WHERE id = ? AND state IN"
+                    " ('pending', 'blocked', 'failed', 'unknown', 'awaiting_approval')",
                     (reason, now, now, tid),
                 )
                 if cur.rowcount == 1:
                     self._event(conn, now, "cancelled", tid, None, None, None, reason)
+                    self._clear_task_data(conn, tid)
                     self._block_dependents(conn, now, tid, f"dependency {tid!r} cancelled")
                     if tid == task_id:
                         final_state = "cancelled"
@@ -986,6 +1543,10 @@ class TaskStore:
                 )
                 if cur.rowcount == 1:
                     reset += 1
+                    # A requeue is an explicit operator decision to start over:
+                    # old checkpoints, approvals and uncertain-effect markers
+                    # must not leak into the new run.
+                    self._clear_task_data(conn, tid)
                     self._event(conn, now, "requeued", tid, None, None, None, reason)
             self._recompute_pending_deps(conn, targets)
             # A requeued task (or dependent) whose dependency is dead can never
@@ -1165,22 +1726,25 @@ class TaskStore:
         ]
 
     def is_idle(self, *, types: Sequence[str] | None = None) -> bool:
-        """True when nothing is pending or running, optionally scoped to task types.
+        """True when no work can make progress right now, optionally scoped to types.
 
-        A worker restricted to some types must not wait for work it can never
-        claim, otherwise ``--once`` would never terminate.
+        Runnable pending tasks and running tasks count as busy. Tasks parked in
+        ``awaiting_approval`` or ``unknown`` (and pending tasks waiting on them)
+        cannot make progress without an operator decision, so they must not keep
+        a worker polling forever. A worker restricted to some types must not wait
+        for work it can never claim, otherwise ``--once`` would never terminate.
         """
-        if not types:
-            row = self.db.query_one(
-                "SELECT COUNT(*) AS n FROM tasks WHERE state IN ('pending', 'running')"
-            )
-        else:
+        sql = (
+            "SELECT COUNT(*) AS n FROM tasks"
+            " WHERE (state = 'running'"
+            "   OR (state = 'pending' AND pending_deps = 0 AND cancel_requested = 0))"
+        )
+        params: tuple = ()
+        if types:
             marks = ",".join("?" * len(types))
-            row = self.db.query_one(
-                "SELECT COUNT(*) AS n FROM tasks WHERE state IN ('pending', 'running')"
-                f" AND type IN ({marks})",
-                tuple(types),
-            )
+            sql += f" AND type IN ({marks})"
+            params = tuple(types)
+        row = self.db.query_one(sql, params)
         return row["n"] == 0
 
     def wait_idle(self, timeout_ms: int = 60_000, poll_ms: int = 50) -> bool:
@@ -1277,6 +1841,22 @@ class TaskStore:
                 depends_on=row["depends_on"],
                 dep_state=row["dep_state"],
             )
+
+        # A task parked for approval must have at least one pending request,
+        # otherwise nobody knows what to approve and it waits forever.
+        for row in self.db.query(
+            "SELECT t.id FROM tasks t WHERE t.state = 'awaiting_approval'"
+            " AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.task_id = t.id"
+            "   AND a.decision = 'pending')"
+        ):
+            add("awaiting_approval_without_request", task_id=row["id"])
+
+        # Non-running tasks must not hold lease bookkeeping.
+        for row in self.db.query(
+            "SELECT id, state FROM tasks WHERE state NOT IN ('running')"
+            " AND (owner IS NOT NULL OR lease_expires_at IS NOT NULL)"
+        ):
+            add("stale_lease", task_id=row["id"], state=row["state"])
 
         ids = [r["id"] for r in self.db.query("SELECT id FROM tasks")]
         edges = [

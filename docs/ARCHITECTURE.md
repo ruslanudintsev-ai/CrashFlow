@@ -200,6 +200,8 @@ is claimable only when `pending_deps = 0`.
 * `stale_fencing_token` — a token that is not the highest issued;
 * `pending_with_cancel_flag` — a `pending` task that `claim()` would refuse;
 * `pending_with_dead_dependency` — a `pending` task whose dependency is `failed`, `cancelled` or `blocked`, i.e. one that can never become runnable;
+* `awaiting_approval_without_request` — an `awaiting_approval` task with no pending approval row;
+* `stale_lease` — a non-running task that still has an owner or `lease_expires_at`, or a running task without them;
 * `cycle` — the stored graph is not acyclic.
 
 The load harness treats a non-empty `verify()` as a failure, which is what makes
@@ -259,3 +261,57 @@ In-flight leases are tracked in a small guarded dict. On shutdown the worker
 stops claiming, waits up to `shutdown_grace_ms` for in-flight work, then calls
 `store.release()` for whatever is left — a graceful release does **not** consume
 an attempt and makes the task immediately claimable again.
+
+---
+
+## 10. Agent integration primitives (schema v2)
+
+Three additive tables support non-idempotent external agents; every write is
+fenced like all other worker writes, and none of their contents are copied into
+the event log.
+
+* **`checkpoints`** — one opaque JSON document per task. `ctx.save_state()`
+  upserts it under the current token and raises `LeaseLost` if fenced out.
+  `claim()` LEFT JOINs it so the next attempt (retry, crash reclaim, approval
+  resume, unknown-resolution retry) restores `ctx.state`. Terminal
+  transitions, denial, `requeue()` and cancel clear it.
+* **`uncertain_effects`** — one marker per `(task_id, effect)` opened by
+  `ctx.begin_uncertain_effect` and deleted by `ctx.end_uncertain_effect`.
+  While a marker remains open, a retryable `fail()`, a lease-expiry reclaim, a
+  shutdown release or `UncertainOutcome` moves the task to `unknown`
+  (owner/lease/fencing cleared, no attempt consumed, `outcome_unknown` event)
+  instead of returning it to `pending`. `pending_deps` of dependents is not
+  released, so dependents wait. `resolve_unknown()` is the only exit: it
+  transitions to `succeeded` (unblock dependents), `failed` (block) or
+  `pending` (delete markers, keep checkpoint).
+* **`approvals`** — one row per `(task_id, action)` with `details`,
+  `decision`, `reason`. `request_approval` moves the task to
+  `awaiting_approval`, clears owner/lease/fencing so the worker slot is freed,
+  and records `approval_requested`. `approve()` returns it to `pending` keeping
+  the checkpoint; `deny()` cancels it, clears task data and blocks dependents.
+  `verify()` reports an awaiting task with no pending approval row.
+
+`is_idle()` ignores `awaiting_approval` and `unknown` tasks (they are not
+work any worker can claim), and `status` counts them separately.
+
+---
+
+## 11. Process-isolated handlers
+
+`HandlerRegistry.register_isolated(name, "module:function")` (CLI:
+`--isolated-handler TYPE=module:function`) runs the handler in a child process
+started by `crashflow.isolate`. The parent and child speak line-delimited JSON
+over stdin/stdout: the child sends `hello`, `check`, `save_state`,
+`begin/end_effect`, `require_approval` and `call_external`; the parent replies
+with a result or a transferable error. All database mutation stays in the
+parent and reuses the same fenced store methods as in-process contexts. The
+child's real stdout is moved to stderr before handler code runs, so prints
+cannot corrupt protocol frames.
+
+The worker's executor loop polls the lease and a reader-thread queue every
+~50 ms while waiting for the child. On timeout, cancellation, lease loss or an
+error frame it returns or raises, and the `finally` block calls `proc.kill()`
+on the child — the only mechanism that stops a handler blocked inside a
+browser or network call. Fencing only removes the worker's right to write task
+state; it does not undo or stop an external action already in flight, which is
+why non-idempotent actions still need an uncertain-effect marker (§10).
