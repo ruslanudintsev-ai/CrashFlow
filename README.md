@@ -47,6 +47,25 @@ python -m crashflow stop            # ask every worker to exit gracefully
 
 ---
 
+## See it recover
+
+```bash
+python scripts/demo.py
+```
+
+The script runs a real 5-task DAG on a real worker process, hard-kills that
+process mid-task, and shows a second worker reap the expired lease and finish
+the job. Below is the timeline rendered from the event log of an actual run
+(`python scripts/demo.py --svg docs/demo.svg`):
+
+![CrashFlow crash recovery timeline](docs/demo.svg)
+
+In the same run the external simulator ends with one effect, zero duplicate
+effects and the ledger matching the effect (`customer-42: 100`), and
+`verify()` returns `ok: true` with every task succeeded.
+
+---
+
 ## One-command reproduction
 
 ```bash
@@ -95,6 +114,7 @@ python -m pytest --durations=10
 | `test_cli.py` | every subcommand and its exit codes |
 | `test_crash_recovery.py` | real subprocesses killed hard; `crash_before_apply` / `crash_after_apply` |
 | `test_load.py` | a scaled-down chaos run inside the suite |
+| `test_demo.py` | the live demo: real kill, lease expiry, recovery, SVG timeline |
 | `test_ci_config.py` | the workflow file itself: every job that runs pytest installs it |
 
 ---
@@ -125,7 +145,7 @@ All 13 audit checks pass (`ok: true`): `no_lost_tasks`, `all_tasks_terminal`,
 `lock_injection_happened` — the last two fail the run if the chaos could not be
 injected at all, so a pass is not vacuous.
 
-The test suite is **295 tests**, all passing (`python -m pytest`, ≈ 145 s).
+The test suite is **296 tests**, all passing (`python -m pytest`, ≈ 150 s).
 The same chaos harness runs on every push in GitHub Actions on
 `ubuntu-latest`; its report is uploaded as the `loadtest-report` artifact.
 
@@ -160,7 +180,11 @@ bench/loadtest.py   the chaos load harness
 docs/ARCHITECTURE.md
 docs/DEFECTS.md     defects found and fixed during development
 docs/LIMITATIONS.md honest limitations and required receiver-side guarantees
+docs/demo.svg       crash-recovery timeline rendered by scripts/demo.py
 scripts/repro.sh    one-command reproduction
+scripts/demo.py     live crash-recovery demonstration
+CHANGELOG.md        release notes
+LICENSE             MIT
 .github/workflows/  CI
 ```
 
@@ -175,3 +199,10 @@ scripts/repro.sh    one-command reproduction
 * [Limitations](docs/LIMITATIONS.md) — what is *not* guaranteed, the receiver
   contract required for effectively-once external effects, and what has not been
   tested.
+* [Changelog](CHANGELOG.md) — release history.
+
+---
+
+## License
+
+[MIT](LICENSE) © 2026 CrashFlow contributors.
