@@ -205,4 +205,4 @@ LICENSE             MIT
 
 ## License
 
-[MIT](LICENSE) © 2026 CrashFlow contributors.
+[MIT](LICENSE) © 2026 Ruslan Udintsev and CrashFlow contributors.

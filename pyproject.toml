@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "crashflow"
-version = "0.1.0"
+version = "0.1.0-alpha"
 description = "Crash-safe DAG task execution engine with leases, fencing tokens and idempotent external effects"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
-authors = [{ name = "CrashFlow contributors" }]
+authors = [{ name = "Ruslan Udintsev" }]
 classifiers = [
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3.12",

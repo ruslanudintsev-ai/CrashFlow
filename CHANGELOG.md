@@ -4,9 +4,9 @@ All notable changes to CrashFlow are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/); pre-1.0 releases may still change
 the CLI and storage schema between minor versions.
 
-## [0.1.0] - 2026-12-15
+## [0.1.0-alpha] - 2026-12-15
 
-First public release.
+First public alpha release.
 
 ### Engine
 
@@ -40,4 +40,4 @@ First public release.
 - Independent adversarial audit D1–D25 recorded in
   [`docs/DEFECTS.md`](docs/DEFECTS.md), each defect pinned by a regression test.
 
-[0.1.0]: https://github.com/ruslanudintsev-ai/crashflow/releases/tag/v0.1.0
+[0.1.0-alpha]: https://github.com/ruslanudintsev-ai/crashflow/releases/tag/v0.1.0-alpha

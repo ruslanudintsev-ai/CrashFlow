@@ -48,7 +48,7 @@ def test_version_is_printed():
         timeout=60,
     )
     assert proc.returncode == 0
-    assert "crashflow 0.1.0" in proc.stdout
+    assert "crashflow 0.1.0-alpha" in proc.stdout
 
 
 def test_init_creates_the_database(tmp_path):
