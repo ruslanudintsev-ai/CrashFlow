@@ -562,10 +562,16 @@ class Worker:
                     )
                 try:
                     value = self._isolated_request(inflight, msg)
+                except LeaseLost:
+                    # The fenced store call proved this attempt no longer owns
+                    # the task: abort now and kill the child in ``finally``
+                    # instead of telling it, so it cannot swallow the error and
+                    # keep performing side effects.
+                    raise
                 except Exception as exc:
                     # Handler-side exceptions (external failures, approval
-                    # requests, lease loss) travel back to the child so its
-                    # own try/except sees them, exactly like in-process code.
+                    # requests, ...) travel back to the child so its own
+                    # try/except sees them, exactly like in-process code.
                     _send({"ok": False, **error_payload(exc)})
                     continue
                 _send({"ok": True, "value": value})
@@ -598,6 +604,7 @@ class Worker:
             if not self.store.save_checkpoint(
                 claim.id, claim.fencing_token, msg.get("state"), worker_id=worker_id
             ):
+                inflight.lease.mark_lost()
                 raise LeaseLost(f"lease for task {claim.id!r} was lost")
             return None
         if op == "begin_effect":
@@ -608,6 +615,7 @@ class Worker:
                 details=msg.get("details") or {},
                 worker_id=worker_id,
             ):
+                inflight.lease.mark_lost()
                 raise LeaseLost(f"lease for task {claim.id!r} was lost")
             return None
         if op == "end_effect":
@@ -625,6 +633,7 @@ class Worker:
             except (TypeError, ValueError) as exc:
                 raise HandlerError(f"checkpoint is not JSON-serialisable: {exc}") from exc
             if not ended:
+                inflight.lease.mark_lost()
                 raise LeaseLost(f"lease for task {claim.id!r} was lost")
             return None
         if op == "require_approval":
@@ -643,6 +652,7 @@ class Worker:
                 requested_by=worker_id,
                 worker_id=worker_id,
             ):
+                inflight.lease.mark_lost()
                 raise LeaseLost(f"lease for task {claim.id!r} was lost")
             raise ApprovalPending(action)
         if op == "call_external":
@@ -697,16 +707,18 @@ class Worker:
                 continue
             if now - item.started_monotonic < item.timeout_ms / 1000.0:
                 continue
-            item.timed_out = True
             # Fail the task *first*: clearing the token fences the handler's
             # eventual completion, and marking the lease lost stops it at its
-            # next cooperative check point.
+            # next cooperative check point. Mark the item timed out only after
+            # the store call succeeded, so a transient database error is
+            # retried on the next heartbeat instead of losing the timeout.
             self.store.fail(
                 item.claim.id,
                 item.claim.fencing_token,
                 f"handler exceeded its {item.timeout_ms} ms timeout",
                 worker_id=self.config.worker_id,
             )
+            item.timed_out = True
             item.lease.mark_lost()
             self.stats.timeouts += 1
 

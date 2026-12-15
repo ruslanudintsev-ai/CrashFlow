@@ -1,8 +1,9 @@
 """Process-isolated handler runtime.
 
 A handler registered through :meth:`crashflow.handlers.HandlerRegistry.register_isolated`
-is executed as ``python -m crashflow.isolate module:function`` in a child
-process. The parent worker and the child speak a line-delimited JSON protocol
+is executed in a child process started with ``python -c`` (see
+:func:`crashflow.isolate.build_child_argv`). The parent worker and the child
+speak a line-delimited JSON protocol
 over the child's stdin/stdout:
 
 * child -> parent requests: ``hello``, ``check``, ``call_external``,

@@ -1,7 +1,12 @@
-# Defects found and fixed
+# Defects and audit findings
 
-Every entry below is a defect that was actually observed during development,
+Sections 1–4 list defects that were actually observed during development,
 reproduced, and fixed. Each one is pinned by a test that fails without the fix.
+Section 5 records findings from the independent `0.2.0-alpha` release audit —
+those were reproduced against the published release code and were **not fixed
+in the published `0.2.0-alpha`**. They are fixed on `main` and included in
+`0.2.0-alpha.1` (`0.2.0a1` on PyPI); each entry records its regression test.
+The `0.2.0a0` artifact on PyPI still contains the audit findings.
 
 Section 3 lists design decisions that were made *up front* to avoid a class of
 defect — they are not included above, because nothing was ever broken by them.
@@ -494,3 +499,195 @@ a wrong test is as dangerous as a wrong implementation.
   slow claim pushed the first heartbeat into the sleep window and renewed the
   lease before the test tried to reclaim it. The heartbeat now waits 2 s, so the
   150 ms lease lapses with a wide margin.
+
+---
+
+## 5. `0.2.0-alpha` release audit — findings fixed in `0.2.0-alpha.1`
+
+Findings A1–A8 were reproduced against the published `0.2.0-alpha` code and
+fixed for `0.2.0-alpha.1` (`0.2.0a1` on PyPI). The `0.2.0a0` artifact still
+contains them.
+
+Independent post-release audit of tag `v0.2.0-alpha` (`08bc870`; `main` at
+audit time adds only the docs commit `cd5f2ea`). Every finding below was
+reproduced against the release code using temporary databases. None was fixed
+in the published `0.2.0-alpha`; all were fixed on `main` and released in
+`0.2.0-alpha.1`, pinned by regression tests. Each entry keeps the observed
+behaviour, impact and fix direction, followed by what changed.
+
+### A1 — Approval content binding is bypassed when `details` is omitted in-process *(High, fixed in 0.2.0-alpha.1)*
+
+`docs/INTEGRATION.md` §8 promises that an approval is bound to the canonical
+JSON of the `details` passed to `require_approval`, so content A never
+authorises content B under the same action name. However,
+`ExecutionContext.require_approval()` passes `details=None` to
+`TaskStore.approval_decision()` (and then `request_approval()`), and
+`approval_decision()` skips the content comparison whenever `details is None`.
+An approval granted for `details={"text": "A"}` therefore authorises a later
+in-process call to `ctx.require_approval("publish")` with no details at all.
+
+Reproduced: claim a task, call `ctx.require_approval("publish", {"text": "A"})`,
+`store.approve(...)`, claim again, then call `ctx.require_approval("publish")`
+with no `details` — it returns immediately instead of re-parking for review.
+The isolated proxy has the opposite behaviour: it forwards omitted details as
+`{}`, which mismatches the stored `{"text": "A"}` and re-parks, so the same
+handler behaves differently in-process and isolated.
+
+Fix direction: make omitted `details` canonicalise to `{}` everywhere (or
+require `details` explicitly), so `approval_decision` always compares content;
+add regression tests covering omitted details in both runtimes.
+
+Fixed on `main`: omitted `details` canonicalise to `{}` in `ExecutionContext.require_approval`, the isolated proxy and `TaskStore.approval_decision`, which now always compares canonical content. Pinned by `tests/test_checkpoints_approvals.py::test_approval_is_bound_to_action_and_exact_content`, `::test_approval_bound_to_action_and_exact_content_with_empty_details` and `::test_changed_content_requires_fresh_approval_in_worker`.
+
+### A2 — Cancellation racing approval/unknown transitions can wedge a task in `pending` with `cancel_requested=1` *(High, fixed in 0.2.0-alpha.1)*
+
+`cancel()` on a running task only sets `cancel_requested = 1`; the handler
+observes it on a later heartbeat/check. In that window:
+
+* `request_approval()` checks `state='running'` and the fencing token but not
+  `cancel_requested`, so it moves the task to `awaiting_approval` with the flag
+  still set. `approve()` then moves `awaiting_approval → pending` without
+  clearing the flag.
+* `mark_unknown()` likewise ignores `cancel_requested`, so a handler raising
+  `UncertainOutcome` after a cancel request parks the task `unknown` with the
+  flag still set. `resolve_unknown(..., outcome="retry")` moves it to `pending`
+  without clearing the flag (and also leaves the previous `error` text on the
+  row).
+
+Reproduced: with a claimed task whose token is still valid, call
+`store.cancel("a")`, then `store.request_approval("a", token, "publish", ...)`
+successfully, then `store.approve("a", "publish")`. The row is `pending`,
+`cancel_requested=1`; `claim()` skips it forever, `is_idle()` returns `True`,
+and `verify()` reports `pending_with_cancel_flag`. The same wedge occurs via
+`mark_unknown()` + `resolve_unknown(..., "retry")`.
+
+Related state-machine defect in `approve()`/`deny()`: the approval row is
+updated first, then the task update uses `WHERE state='awaiting_approval'`.
+If that task update matches zero rows, the body returns `False` (so
+`Database.write()` commits instead of rolling back) and the approval decision
+is changed anyway. Reproduced by moving the task out of `awaiting_approval`
+and calling `approve()`: it returns `False`, yet the approval row becomes
+`approved` while the task stays in its other state.
+
+Fix direction: treat `cancel_requested` as fencing/cancellation in
+`request_approval` and `mark_unknown` (or cancel the task there); clear
+`cancel_requested` and `error` when returning to `pending`; validate the task
+state before changing the approval row, or raise to roll back on mismatch;
+extend `verify()` to detect cancel-flagged `awaiting_approval` as well.
+
+Fixed on `main`: `request_approval` and `mark_unknown` let a pending cancel win by transitioning the running task to `cancelled` and blocking dependents; `approve`/`deny` validate task and approval states before either update and raise to roll back on mismatch; `approve` and all `resolve_unknown` outcomes clear `cancel_requested` (and stale `error` on retry); `verify()` reports `awaiting_approval_with_cancel_flag` and `unknown_with_cancel_flag`. Pinned by `tests/test_checkpoints_approvals.py::test_approval_request_after_cancel_wins_over_parking`, `::test_approve_and_deny_do_not_commit_when_task_left_awaiting`, `::test_verify_detects_cancel_flag_on_parked_states` and `tests/test_uncertain_effects.py::test_mark_unknown_after_cancel_transitions_to_cancelled`, `::test_resolve_unknown_retry_clears_cancel_flag_and_stale_error`.
+
+### A3 — `requeue()` bypasses uncertain-effect reconciliation and can run concurrent/duplicate external actions *(High, fixed in 0.2.0-alpha.1)*
+
+`requeue()` is documented in `docs/INTEGRATION.md` §6/`ARCHITECTURE.md` §10 as
+clearing handler data, but it resets **any** task state to `pending` in one
+shot and calls `_clear_task_data()`, which deletes `checkpoints`, `approvals`
+and `uncertain_effects`, without stopping a running worker or consulting
+whether a non-idempotent action is unresolved.
+
+Reproduced on an `unknown` task with an open `publish` marker: `store.requeue`
+returns `1`, the marker is gone, the task is `pending` and immediately
+claimable. This directly contradicts the stated rule that an `unknown` task
+has its markers stay in place and is never retried automatically, bypassing
+`resolve_unknown(..., outcome="retry")` (whose whole purpose is an explicit
+post-verification decision). Requeueing a `running` task has the same problem:
+it clears owner/token immediately without flagging the old worker, so a new
+attempt can be claimed and execute concurrently with the old handler whose
+markers/checkpoint were just deleted. The `requeue()` docstring's claim that
+"External effects are protected by the stable idempotency key" is only true
+for receivers honouring R1–R5; ordinary non-idempotent sites have no such
+protection.
+
+Fix direction: refuse `requeue()` for `unknown` (and preferably `running`)
+tasks, or require an explicit force/resolve path with documented warnings;
+update the docstring and §6 wording so requeue is not presented as safe for
+in-flight non-idempotent effects.
+
+Fixed on `main`: `requeue()` refuses `unknown` tasks and any target with an open uncertain-effect marker, refuses `running` targets unless explicit `force=True` / CLI `--force` is passed (with docstring/docs warning that in-flight non-idempotent effects may still land), and its docstring no longer claims general idempotency-key protection. Internal requeue-while-running tests pass `force=True`. Pinned by `tests/test_checkpoints_approvals.py::test_requeue_refuses_an_open_effect_and_keeps_state`, `tests/test_uncertain_effects.py::test_requeue_refuses_unknown_and_running_without_force` and `tests/test_cli.py::test_requeue_running_requires_force`.
+
+### A4 — Fenced isolated-handler RPC does not mark the local lease lost, so the child can continue after fencing *(Medium, fixed in 0.2.0-alpha.1)*
+
+In-process `ExecutionContext` methods call `self.lease.mark_lost()` when a
+fenced store write returns `False`. The isolated parent path in
+`Worker._isolated_request()` (`save_state`, `begin_effect`, `end_effect`,
+`require_approval`) raises `LeaseLost` to the child but does **not** call
+`inflight.lease.mark_lost()`. `_run_isolated()` catches the exception, sends
+the error frame to the child, and continues its poll loop; the local lease
+mirror only becomes lost when a later heartbeat observes it (up to
+`heartbeat_ms` later). A handler that catches `LeaseLost` can keep executing
+side effects in that window instead of being force-killed.
+
+Reproduced with a real child handler: while it waited on a signal, the task
+row was fenced to another owner/token. `ctx.save_state()` raised `LeaseLost`
+inside the child; the child caught it, wrote a marker file, and returned a
+result. The parent accepted the result path and `inflight.lease.lost` was
+still `False` (the subsequent store write would fence out, but stopping was
+delayed and the child's local side effect already ran).
+
+Fix direction: call `inflight.lease.mark_lost()` whenever a proxied store call
+is fenced out (and let the outer loop raise/kill before returning to the child
+where possible); add a real-child regression test for a caught `LeaseLost`.
+
+Fixed on `main`: `_isolated_request` marks the local lease lost on every fenced store call and `_run_isolated` re-raises `LeaseLost` so the `finally` block kills the child instead of sending the error back. Pinned by `tests/test_isolated_handlers.py::test_fenced_child_write_kills_child_instead_of_letting_it_continue` with a real child handler that catches `LeaseLost`.
+
+### A5 — A transient `store.fail()` error permanently loses the handler timeout *(Medium, pre-existing, fixed in 0.2.0-alpha.1)*
+
+`Worker._heartbeat_once()` sets `item.timed_out = True` before calling
+`self.store.fail(...)`. The exception handler in `_heartbeat_loop()` logs and
+swallows a failure (for example, DB pressure exhausting retries). On the next
+heartbeat, the already-`timed_out` item is skipped, `mark_lost()` was never
+called, and the lease keeps being renewed — so the timed-out handler can run
+indefinitely and its timeout is never enforced.
+
+Reproduced with a stub store whose first `fail()` raises `RuntimeError` and
+whose later calls succeed: after two `_heartbeat_once()` calls,
+`fail_calls == 1`, `item.timed_out == True`, `lease_lost == False`, and
+`stats.timeouts == 0`.
+
+Fix direction: set `timed_out` only after `store.fail()` succeeds (or clear it
+on failure and retry next tick), and mark the lease lost in a `finally` path.
+
+Fixed on `main`: `_heartbeat_once()` sets `timed_out`, marks the lease lost and increments `timeouts` only after `store.fail()` succeeds, so a transient error is retried on the next heartbeat. Pinned by `tests/test_worker.py::test_timeout_is_retried_after_a_transient_store_error`.
+
+### A6 — `outcome_unknown` event reports a reclaim count that is never persisted *(Low, fixed in 0.2.0-alpha.1)*
+
+`reclaim_expired()` passes `reclaims=row["reclaims"] + 1` to `_park_unknown()`
+when an expired task with an open marker is parked `unknown`. The event detail
+records that incremented number, but `_park_unknown()`'s `UPDATE tasks` does
+not write `reclaims` back to the row, so the task row still shows the old
+value. Reproduced: first reclaim with `publish` open emits
+`{"effects": ["publish"], "reason": "lease_expired", "reclaims": 1}` while
+`get_task(...).reclaims == 0`.
+
+Fix direction: increment `reclaims` in the same `UPDATE` that parks the task,
+or emit the persisted counter value (and decide whether reclaim budget should
+count unknown-parking reclaims).
+
+Fixed on `main`: `_park_unknown()` writes `reclaims = COALESCE(?, reclaims)` in the same update that emits the event detail. Pinned by the extended `tests/test_uncertain_effects.py::test_reclaim_expired_with_unresolved_effect_parks_unknown`.
+
+### A7 — `status --task` reports `has_checkpoint: false` for a valid empty checkpoint *(Low, fixed in 0.2.0-alpha.1)*
+
+`cmd_status()` computes `detail["has_checkpoint"] = bool(store.load_checkpoint(...))`.
+A checkpoint row containing `{}` (a normal fresh handler state saved via
+`ctx.save_state()`) — or `[]`, `0`, `false`, `null` — is truthy-falsey and
+reported as absent even though the row exists. Reproduced: `save_checkpoint`
+with `{}` returns `True` and the row exists, while `bool(load_checkpoint())`
+is `False`. Fix by checking row existence (`load_checkpoint` returning `None`
+for absence) rather than truthiness.
+
+Fixed on `main`: `TaskStore.has_checkpoint()` checks row existence and `cmd_status()` uses it. Pinned by `tests/test_cli.py::test_status_reports_an_empty_checkpoint_as_present`.
+
+### A8 — Release documentation drift in the `0.2.0-alpha` tag *(Low, fixed in 0.2.0-alpha.1)*
+
+* `README.md` at the tag and on `main` says "**350 tests**", while
+  `python -m pytest --collect-only` collects **360** tests and `CHANGELOG.md`
+  states 360 total.
+* `crashflow/isolate.py`'s module docstring says handlers run as
+  `python -m crashflow.isolate module:function`; `build_child_argv()` actually
+  launches `python -c "from crashflow.isolate import main; ..."` and
+  `docs/INTEGRATION.md` §9 correctly describes `python -c`.
+
+These do not affect runtime behaviour but make the release artifact's
+documentation inaccurate.
+
+Fixed on `main` in documentation only: `isolate.py` describes the actual `python -c` launch, README reports the current collected test count (372 after the audit regression tests), and ARCHITECTURE/INTEGRATION/CHANGELOG reflect the fixes above. The published `0.2.0a0` artifact retains the old wording.

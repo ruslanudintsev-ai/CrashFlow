@@ -4,11 +4,54 @@ All notable changes to CrashFlow are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/); pre-1.0 releases may still change
 the CLI and storage schema between minor versions.
 
+## [0.2.0-alpha.1] - 2026-12-15
+
+Follow-up alpha for the independent `0.2.0-alpha` release audit (A1–A8 in
+[`docs/DEFECTS.md`](docs/DEFECTS.md)). Published to PyPI as
+[`0.2.0a1`](https://pypi.org/project/crashflow/0.2.0a1/) (PEP 440 normalises
+`0.2.0-alpha.1`); install with `python -m pip install crashflow==0.2.0a1`.
+The earlier `0.2.0a0` artifact on PyPI still contains the audit findings;
+upgrade to `0.2.0a1`.
+
+### Fixed
+
+- **Approval content binding with omitted details.** Omitted `details`
+  canonicalise to `{}` in-process, isolated and in the store, and
+  `approval_decision()` always compares content (no wildcard for `None`).
+- **Cancel racing approval/unknown transitions.** `request_approval()` and
+  `mark_unknown()` let `cancel_requested` win (task becomes `cancelled`,
+  dependents blocked); `approve()`/`deny()` validate task and approval states
+  before changing either so a mismatch never commits a partial decision;
+  `approve()` and `resolve_unknown()` clear `cancel_requested` and stale
+  errors when returning to `pending`; `verify()` detects cancel-flagged
+  `awaiting_approval`/`unknown` rows.
+- **`requeue()` uncertain-effect safety.** Refuses `unknown` tasks and any
+  target with an open uncertain-effect marker; refuses `running` targets
+  unless explicit `force=True` / CLI `--force` is passed (with warnings about
+  in-flight non-idempotent effects). Docstring and docs no longer present the
+  stable idempotency key as general protection.
+- **Fenced isolated-handler RPC stops the child.** A proxied store call fenced
+  out marks the local lease lost and `_run_isolated()` re-raises `LeaseLost`
+  to kill the child instead of letting it catch the error and continue.
+- **Handler timeout survives transient store errors.** `_heartbeat_once()`
+  marks the attempt timed out only after `store.fail()` succeeds, so a
+  transient failure is retried on the next heartbeat.
+- **Persisted reclaim counter on unknown parking.** `_park_unknown()` writes
+  the incremented `reclaims` value in the same update as the event detail.
+- **Empty checkpoints reported as present.** `status --task` uses row
+  existence (`has_checkpoint`) instead of truthiness of the JSON value.
+- **Documentation drift.** Isolated-handler docstring now describes the
+  actual `python -c` launch; README test count updated.
+
+### Quality
+
+- 12 new regression tests (372 total), pinning each audit finding.
+
 ## [0.2.0-alpha] - 2026-12-15
 
 Second public alpha: the first release containing the agent-integration
 primitives (for WebHands and similar external agents) together with the
-independent audit hardening. CrashFlow remains a generic engine with no
+integration audit hardening. CrashFlow remains a generic engine with no
 dependency on WebHands, browsers or LLMs. Published to PyPI as
 [`0.2.0a0`](https://pypi.org/project/crashflow/0.2.0a0/) (PEP 440 normalises
 `0.2.0-alpha`); install with `python -m pip install crashflow==0.2.0a0`.
@@ -113,5 +156,6 @@ First public alpha release. Published to PyPI as
 - Independent adversarial audit D1–D27 recorded in
   [`docs/DEFECTS.md`](docs/DEFECTS.md), each defect pinned by a regression test.
 
+[0.2.0-alpha.1]: https://github.com/ruslanudintsev-ai/CrashFlow/releases/tag/v0.2.0-alpha.1
 [0.2.0-alpha]: https://github.com/ruslanudintsev-ai/CrashFlow/releases/tag/v0.2.0-alpha
 [0.1.0-alpha]: https://github.com/ruslanudintsev-ai/CrashFlow/releases/tag/v0.1.0-alpha

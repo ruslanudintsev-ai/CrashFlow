@@ -282,8 +282,11 @@ outcome, approval and checkpointed page walking.
   checkpoint with draft state would republish.
 * Checkpoints are stored locally in the `checkpoints` table, never in the event
   log, and are deleted when the task reaches `succeeded`, `failed` or
-  `cancelled`, when a task is denied, or when `store.requeue()` resets it.
-  `resolve_unknown(retry)` intentionally keeps the checkpoint.
+  `cancelled`, when a task is denied, or when `store.requeue()` is allowed to
+  reset it. `resolve_unknown(retry)` intentionally keeps the checkpoint.
+  `requeue()` refuses `unknown` tasks and any target with an open uncertain
+  marker, so it cannot silently discard a checkpoint or marker that still
+  describes a possible external effect.
 
 Checkpointing progress is necessary but not sufficient: after a crash the
 handler must still **verify external state** before trusting its own checkpoint
@@ -328,10 +331,19 @@ While a marker is open, CrashFlow will not retry the task:
 | worker shuts down and releases mid-action | parked `unknown` (`reason: released`) |
 | handler raises `UncertainOutcome` | parked `unknown` |
 | task is cancelled | `cancelled` (operator's explicit intent), markers cleared |
+| `requeue()` requested | refused while the task is `unknown` or any target has an open marker |
+
+`requeue()` also refuses `running` tasks unless `--force` / `force=True` is
+passed explicitly. Forcing clears the old owner/token immediately, but the
+old worker is fenced out only at its next heartbeat or write, so it can
+overlap a new attempt and an in-flight non-idempotent effect may still land:
+force only when the effect is idempotent or the operator knows the worker is
+gone.
 
 An `unknown` task is never claimed by any worker, regardless of time. Its
 markers stay in place until an operator or application-specific reconciliation
-code checks the external system and resolves it. The verifier should confirm
+code checks the external system and resolves it (or explicitly cancels it).
+The verifier should confirm
 the exact action and target using the marker details, task payload/checkpoint,
 and authoritative external state; CrashFlow cannot perform that check itself.
 For example, when recovering a draft creation, look it up by a preassigned
@@ -354,9 +366,9 @@ store.resolve_unknown("post-42", outcome="retry", reason="verified absent, safe 
 
 * `succeeded` → `succeeded`, dependents unblocked, markers/checkpoint cleared.
 * `failed` → `failed` with `reason`, dependents blocked, markers/checkpoint cleared.
-* `retry` → `pending`, markers deleted, checkpoint kept, claimable immediately;
-  the handler must still verify its checkpoint/external state before repeating
-  a non-idempotent action.
+* `retry` → `pending`, markers deleted, checkpoint kept, `cancel_requested` and
+  stale `error` cleared, claimable immediately; the handler must still verify
+  its checkpoint/external state before repeating a non-idempotent action.
 
 Only an `unknown` task can be resolved (otherwise `InvalidTask`); an unknown
 outcome must be `succeeded`, `failed` or `retry` (otherwise `ValueError`).
@@ -417,12 +429,17 @@ ctx.require_approval("publish", {"text": text})   # details are for the operator
 * `require_approval` raises `ApprovalDenied` when it sees a denied decision.
 * CLI: `python -m crashflow approve|deny ID ACTION [--reason ...]`.
 * Approval decisions are per `(task_id, action)` **and** the canonical JSON of
-  the `details` passed to `require_approval`. An approval granted for content A
-  or destination A never authorises content B or destination B under the same
-  action name: on a mismatch the previous decision is ignored and the request
-  is reset to `pending` for fresh human review. Put the exact operation,
-  destination and a stable content identifier/digest into `details`; keep them
-  deterministic so an identical request matches its own approval.
+  the `details` passed to `require_approval`. Omitting `details` means `{}`
+  and is always compared too — it is never a wildcard, in-process or isolated.
+  An approval granted for content A or destination A never authorises content
+  B or destination B under the same action name: on a mismatch the previous
+  decision is ignored and the request is reset to `pending` for fresh human
+  review. Put the exact operation, destination and a stable content
+  identifier/digest into `details`; keep them deterministic so an identical
+  request matches its own approval.
+* A cancellation request that lands before `request_approval` or `mark_unknown`
+  wins: the task transitions to `cancelled` (dependents blocked) instead of
+  parking in `awaiting_approval`/`unknown` with a leftover cancel flag.
 * Operator `reason` strings are kept only on local rows (approval/task error);
   they are never written to the event log.
 
@@ -460,7 +477,9 @@ stderr, so it cannot corrupt the protocol.
 
 On timeout, cancellation or lease loss the parent loop (which polls the lease
 every ~50 ms) calls `proc.kill()` on the child, even if it is blocked inside a
-browser call.
+browser call. A fenced store call proxied from the child also marks the local
+lease lost and aborts the parent loop immediately, killing the child instead of
+sending `LeaseLost` back where a handler could catch and swallow it.
 
 **Fencing is not stopping.** A fencing token only removes a stale worker's
 right to write task state. It does not stop, undo or recall an external action
@@ -524,9 +543,9 @@ that inserts a new row on every publish (`tests/agent_handlers.py`):
 
 | Test file | Covers |
 | --- | --- |
-| `tests/test_checkpoints_approvals.py` | checkpoint fencing/restore/cleanup, retry resume, approval pause/approve/deny/cancel, approval content binding and changed-content re-approval, confirmed-checkpoint-before-draft recovery, privacy canaries |
-| `tests/test_uncertain_effects.py` | fail/timeout/reclaim/release with open marker → `unknown`, no retries, resolve succeeded/failed/retry, `UncertainOutcome`, cleared marker retries normally, atomic end+checkpoint fencing/validation, event-log privacy canaries |
-| `tests/test_isolated_handlers.py` | real child processes: happy path, noisy stdout, proxied external calls, timeout/cancel/lease-loss force kill, approval pause/resume and content binding, crash after publish, real crash right after atomic end (retry verifies, no duplicate), approval crash recovery, checkpoint resume after crash |
+| `tests/test_checkpoints_approvals.py` | checkpoint fencing/restore/cleanup, retry resume, approval pause/approve/deny/cancel, approval content binding (including omitted/empty details) and changed-content re-approval, cancel-aware approval transitions and atomic approve/deny, confirmed-checkpoint-before-draft recovery, privacy canaries |
+| `tests/test_uncertain_effects.py` | fail/timeout/reclaim/release with open marker → `unknown`, no retries, persisted reclaim count, cancel-aware unknown parking, resolve succeeded/failed/retry clearing flags/errors, `UncertainOutcome`, requeue refusal for unknown/running/open markers, cleared marker retries normally, atomic end+checkpoint fencing/validation, event-log privacy canaries |
+| `tests/test_isolated_handlers.py` | real child processes: happy path, noisy stdout, proxied external calls, timeout/cancel/lease-loss force kill, fenced proxied write kills a child that catches `LeaseLost`, approval pause/resume and content binding, crash after publish, real crash right after atomic end (retry verifies, no duplicate), approval crash recovery, checkpoint resume after crash |
 | `tests/test_agent_integration.py` | CLI end-to-end with worker processes hard-killed mid-publish and mid-page-walk, reaper parking `unknown`, approval round-trip and denial, resolve outcomes |
 
 All four files run in the default CI test step (they are deliberately not
@@ -542,6 +561,7 @@ marked `crash`), and use fake data only.
   `Worker`, `HandlerRegistry`, `ExecutionContext` and the error classes are the
   supported integration surface; internal modules may change before 1.0.
 * `0.2.0-alpha` (`0.2.0a0` on PyPI) is the first release containing this
-  integration surface and the audit hardening above.
+  integration surface. `0.2.0-alpha.1` (`0.2.0a1` on PyPI) is the follow-up
+  release containing the `0.2.0-alpha` audit fixes.
 * While on `0.x`, minor versions may still change the CLI and storage schema;
   changes are recorded in [`CHANGELOG.md`](../CHANGELOG.md).

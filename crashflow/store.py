@@ -31,7 +31,13 @@ from typing import Any
 
 from crashflow.clock import Clock
 from crashflow.db import Database
-from crashflow.errors import CycleDetected, DuplicateTask, InvalidTask, TaskNotFound
+from crashflow.errors import (
+    CorruptState,
+    CycleDetected,
+    DuplicateTask,
+    InvalidTask,
+    TaskNotFound,
+)
 from crashflow.graph import find_cycle, reachable
 from crashflow.models import ClaimedTask, TaskRow, TaskSpec, TaskState
 from crashflow.retry import RetryPolicy
@@ -160,9 +166,10 @@ class TaskStore:
         """
         cur = conn.execute(
             "UPDATE tasks SET state = 'unknown', error = ?, updated_at = ?, owner = NULL,"
-            " lease_expires_at = NULL, fencing_token = NULL, next_run_at = 0"
+            " lease_expires_at = NULL, fencing_token = NULL, next_run_at = 0,"
+            " reclaims = COALESCE(?, reclaims)"
             " WHERE id = ? AND state = 'running' AND fencing_token = ?",
-            (error, now, task_id, fencing_token),
+            (error, now, reclaims, task_id, fencing_token),
         )
         if cur.rowcount == 0:
             return False
@@ -1099,6 +1106,15 @@ class TaskStore:
             return {}
         return json.loads(row["data"])
 
+    def has_checkpoint(self, task_id: str) -> bool:
+        """True when a checkpoint row exists, including one holding ``{}``."""
+        return (
+            self.db.query_one(
+                "SELECT 1 FROM checkpoints WHERE task_id = ?", (task_id,)
+            )
+            is not None
+        )
+
     def begin_uncertain_effect(
         self,
         task_id: str,
@@ -1249,12 +1265,12 @@ class TaskStore:
     def approval_decision(
         self, task_id: str, action: str, *, details: dict | None = None
     ) -> str | None:
-        """Return the decision for ``(task_id, action)``.
+        """Return the decision for ``(task_id, action)`` bound to exact content.
 
-        When ``details`` is given, the decision only applies if the canonical
-        approval content matches what was requested: an approval granted for
-        one payload/destination cannot authorise a different one under the same
-        action name.
+        Omitted ``details`` means the empty object, exactly like ``{}``, and is
+        compared against the canonical approval content. An approval granted
+        for one payload/destination can therefore never authorise a different
+        one (or a request that omits details) under the same action name.
         """
         row = self.db.query_one(
             "SELECT decision, details FROM approvals WHERE task_id = ? AND action = ?",
@@ -1262,7 +1278,7 @@ class TaskStore:
         )
         if row is None:
             return None
-        if details is not None and row["details"] != _json(details or {}):
+        if row["details"] != _json(details or {}):
             return None
         return row["decision"]
 
@@ -1288,7 +1304,7 @@ class TaskStore:
 
         def body(conn: sqlite3.Connection) -> bool:
             row = conn.execute(
-                "SELECT state, fencing_token, attempt FROM tasks WHERE id = ?",
+                "SELECT state, fencing_token, attempt, cancel_requested FROM tasks WHERE id = ?",
                 (task_id,),
             ).fetchone()
             if row is None or row["state"] != "running" or row["fencing_token"] != fencing_token:
@@ -1303,10 +1319,36 @@ class TaskStore:
                     {"action": action},
                 )
                 return False
+            if row["cancel_requested"]:
+                cur = conn.execute(
+                    "UPDATE tasks SET state = 'cancelled', error = 'cancelled',"
+                    " finished_at = ?, updated_at = ?, owner = NULL,"
+                    " lease_expires_at = NULL, fencing_token = NULL"
+                    " WHERE id = ? AND state = 'running' AND fencing_token = ?"
+                    "   AND cancel_requested = 1",
+                    (now, now, task_id, fencing_token),
+                )
+                if cur.rowcount == 1:
+                    self._event(
+                        conn,
+                        now,
+                        "cancelled",
+                        task_id,
+                        worker_id,
+                        fencing_token,
+                        None,
+                        {"reason": "cancel_requested_before_approval"},
+                    )
+                    self._clear_task_data(conn, task_id)
+                    self._block_dependents(
+                        conn, now, task_id, f"dependency {task_id!r} cancelled"
+                    )
+                return False
             cur = conn.execute(
                 "UPDATE tasks SET state = 'awaiting_approval', updated_at = ?, owner = NULL,"
                 " lease_expires_at = NULL, fencing_token = NULL, next_run_at = 0"
-                " WHERE id = ? AND state = 'running' AND fencing_token = ?",
+                " WHERE id = ? AND state = 'running' AND fencing_token = ?"
+                "   AND cancel_requested = 0",
                 (now, task_id, fencing_token),
             )
             if cur.rowcount == 0:  # pragma: no cover - defensive
@@ -1373,22 +1415,38 @@ class TaskStore:
         now = self.clock.now_ms()
 
         def body(conn: sqlite3.Connection) -> bool:
-            if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() is None:
+            task_row = conn.execute(
+                "SELECT state FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if task_row is None:
                 raise TaskNotFound(task_id)
+            if task_row["state"] != "awaiting_approval":
+                return False
+            approval_row = conn.execute(
+                "SELECT decision FROM approvals WHERE task_id = ? AND action = ?",
+                (task_id, action),
+            ).fetchone()
+            if approval_row is None or approval_row["decision"] != "pending":
+                return False
             cur = conn.execute(
                 "UPDATE approvals SET decision = 'approved', reason = ?, decided_at = ?"
                 " WHERE task_id = ? AND action = ? AND decision = 'pending'",
                 (reason, now, task_id, action),
             )
-            if cur.rowcount == 0:
-                return False
+            if cur.rowcount != 1:  # pragma: no cover - defensive under write lock
+                raise CorruptState(
+                    f"approval {action!r} for task {task_id!r} changed during approval"
+                )
             updated = conn.execute(
-                "UPDATE tasks SET state = 'pending', error = NULL, next_run_at = ?,"
-                " updated_at = ? WHERE id = ? AND state = 'awaiting_approval'",
+                "UPDATE tasks SET state = 'pending', error = NULL, cancel_requested = 0,"
+                " next_run_at = ?, updated_at = ?"
+                " WHERE id = ? AND state = 'awaiting_approval'",
                 (now, now, task_id),
             )
-            if updated.rowcount == 0:
-                return False
+            if updated.rowcount != 1:  # pragma: no cover - defensive under write lock
+                raise CorruptState(
+                    f"task {task_id!r} left awaiting_approval while approving"
+                )
             self._event(
                 conn,
                 now,
@@ -1408,25 +1466,41 @@ class TaskStore:
         now = self.clock.now_ms()
 
         def body(conn: sqlite3.Connection) -> bool:
-            if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() is None:
+            task_row = conn.execute(
+                "SELECT state FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if task_row is None:
                 raise TaskNotFound(task_id)
+            if task_row["state"] != "awaiting_approval":
+                return False
+            approval_row = conn.execute(
+                "SELECT decision FROM approvals WHERE task_id = ? AND action = ?",
+                (task_id, action),
+            ).fetchone()
+            if approval_row is None or approval_row["decision"] != "pending":
+                return False
             cur = conn.execute(
                 "UPDATE approvals SET decision = 'denied', reason = ?, decided_at = ?"
                 " WHERE task_id = ? AND action = ? AND decision = 'pending'",
                 (reason, now, task_id, action),
             )
-            if cur.rowcount == 0:
-                return False
+            if cur.rowcount != 1:  # pragma: no cover - defensive under write lock
+                raise CorruptState(
+                    f"approval {action!r} for task {task_id!r} changed during denial"
+                )
             message = f"approval denied for {action!r}"
             if reason:
                 message = f"{message}: {reason}"
             updated = conn.execute(
                 "UPDATE tasks SET state = 'cancelled', error = ?, finished_at = ?,"
-                " updated_at = ? WHERE id = ? AND state = 'awaiting_approval'",
+                " updated_at = ?, cancel_requested = 0"
+                " WHERE id = ? AND state = 'awaiting_approval'",
                 (message, now, now, task_id),
             )
-            if updated.rowcount == 0:
-                return False
+            if updated.rowcount != 1:  # pragma: no cover - defensive under write lock
+                raise CorruptState(
+                    f"task {task_id!r} left awaiting_approval while denying"
+                )
             self._event(
                 conn,
                 now,
@@ -1460,6 +1534,37 @@ class TaskStore:
         now = self.clock.now_ms()
 
         def body(conn: sqlite3.Connection) -> bool:
+            row = conn.execute(
+                "SELECT state, fencing_token, cancel_requested FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if row is None or row["state"] != "running" or row["fencing_token"] != fencing_token:
+                return False
+            if row["cancel_requested"]:
+                cur = conn.execute(
+                    "UPDATE tasks SET state = 'cancelled', error = 'cancelled',"
+                    " finished_at = ?, updated_at = ?, owner = NULL,"
+                    " lease_expires_at = NULL, fencing_token = NULL"
+                    " WHERE id = ? AND state = 'running' AND fencing_token = ?"
+                    "   AND cancel_requested = 1",
+                    (now, now, task_id, fencing_token),
+                )
+                if cur.rowcount == 1:
+                    self._event(
+                        conn,
+                        now,
+                        "cancelled",
+                        task_id,
+                        worker_id,
+                        fencing_token,
+                        None,
+                        {"reason": "cancel_requested_before_unknown"},
+                    )
+                    self._clear_task_data(conn, task_id)
+                    self._block_dependents(
+                        conn, now, task_id, f"dependency {task_id!r} cancelled"
+                    )
+                return False
             return self._park_unknown(
                 conn,
                 now,
@@ -1502,7 +1607,8 @@ class TaskStore:
             if outcome == "succeeded":
                 conn.execute(
                     "UPDATE tasks SET state = 'succeeded', result = ?, error = NULL,"
-                    " finished_at = ?, updated_at = ? WHERE id = ? AND state = 'unknown'",
+                    " cancel_requested = 0, finished_at = ?, updated_at = ?"
+                    " WHERE id = ? AND state = 'unknown'",
                     (_json(result), now, now, task_id),
                 )
                 self._event(conn, now, "resolved", task_id, None, None, None, detail)
@@ -1512,8 +1618,8 @@ class TaskStore:
             if outcome == "failed":
                 message = reason or "resolved as failed after unknown external outcome"
                 conn.execute(
-                    "UPDATE tasks SET state = 'failed', error = ?, finished_at = ?,"
-                    " updated_at = ? WHERE id = ? AND state = 'unknown'",
+                    "UPDATE tasks SET state = 'failed', error = ?, cancel_requested = 0,"
+                    " finished_at = ?, updated_at = ? WHERE id = ? AND state = 'unknown'",
                     (message, now, now, task_id),
                 )
                 self._event(conn, now, "resolved", task_id, None, None, None, detail)
@@ -1525,7 +1631,8 @@ class TaskStore:
             # attempt is allowed to run, but keep the checkpoint and approvals.
             conn.execute("DELETE FROM uncertain_effects WHERE task_id = ?", (task_id,))
             conn.execute(
-                "UPDATE tasks SET state = 'pending', next_run_at = ?, updated_at = ?"
+                "UPDATE tasks SET state = 'pending', error = NULL, cancel_requested = 0,"
+                " next_run_at = ?, updated_at = ?"
                 " WHERE id = ? AND state = 'unknown'",
                 (now, now, task_id),
             )
@@ -1595,14 +1702,23 @@ class TaskStore:
 
         return self.db.write(body)
 
-    def requeue(self, task_id: str, *, reason: str = "requeued") -> int:
+    def requeue(
+        self, task_id: str, *, reason: str = "requeued", force: bool = False
+    ) -> int:
         """Reset a task and everything downstream back to pending.
 
         Dependents are always reset as well: a task that already consumed a
-        result must be re-run when that result is withdrawn. External effects are
-        protected by the stable idempotency key, so re-running a succeeded task
-        does not apply its effect twice. ``reason`` is accepted for API/CLI
-        compatibility but deliberately never written to the event log.
+        result must be re-run when that result is withdrawn.
+
+        Requeue refuses tasks that are not safe to start over blindly:
+        ``unknown`` tasks (use :meth:`resolve_unknown`), any target with an
+        unresolved uncertain-effect marker, and ``running`` targets unless
+        ``force=True`` is passed explicitly. Under ``force`` the old worker is
+        fenced out only when it next renews its lease or writes, so an in-flight
+        non-idempotent external effect may still land: forcing is unsafe unless
+        the effect is idempotent or the operator knows the worker is gone.
+        ``reason`` is accepted for API/CLI compatibility but deliberately never
+        written to the event log.
         """
         _ = reason
         now = self.clock.now_ms()
@@ -1611,6 +1727,30 @@ class TaskStore:
             if conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone() is None:
                 raise TaskNotFound(task_id)
             targets = [task_id] + sorted(self._transitive_dependents(conn, task_id))
+            for tid in targets:
+                row = conn.execute(
+                    "SELECT state FROM tasks WHERE id = ?", (tid,)
+                ).fetchone()
+                state = row["state"] if row is not None else None
+                markers = conn.execute(
+                    "SELECT COUNT(*) AS n FROM uncertain_effects WHERE task_id = ?",
+                    (tid,),
+                ).fetchone()["n"]
+                if state == "unknown":
+                    raise InvalidTask(
+                        f"cannot requeue task {tid!r} in state 'unknown';"
+                        " resolve it explicitly with resolve_unknown() or cancel it"
+                    )
+                if markers:
+                    raise InvalidTask(
+                        f"cannot requeue task {tid!r} with {markers} unresolved"
+                        " uncertain-effect marker(s); resolve the unknown outcome or cancel it"
+                    )
+                if state == "running" and not force:
+                    raise InvalidTask(
+                        f"cannot requeue running task {tid!r}; pass force=True to reset it"
+                        " (unsafe for in-flight non-idempotent effects)"
+                    )
             reset = 0
             for tid in targets:
                 cur = conn.execute(
@@ -1624,8 +1764,8 @@ class TaskStore:
                 if cur.rowcount == 1:
                     reset += 1
                     # A requeue is an explicit operator decision to start over:
-                    # old checkpoints, approvals and uncertain-effect markers
-                    # must not leak into the new run.
+                    # old checkpoints, approvals and markers must not leak into
+                    # the new run.
                     self._clear_task_data(conn, tid)
                     self._event(conn, now, "requeued", tid, None, None, None, None)
             self._recompute_pending_deps(conn, targets)
@@ -1904,6 +2044,14 @@ class TaskStore:
             "SELECT id FROM tasks WHERE state = 'pending' AND cancel_requested = 1"
         ):
             add("pending_with_cancel_flag", task_id=row["id"])
+
+        # Parked states are never observed by a claim or heartbeat, so a
+        # leftover cancel flag would wedge the task there forever.
+        for row in self.db.query(
+            "SELECT id, state FROM tasks WHERE state IN ('awaiting_approval', 'unknown')"
+            " AND cancel_requested = 1"
+        ):
+            add(f"{row['state']}_with_cancel_flag", task_id=row["id"])
 
         # claim() only runs a task when every dependency has succeeded, so a
         # pending task with a failed, cancelled or blocked dependency can never

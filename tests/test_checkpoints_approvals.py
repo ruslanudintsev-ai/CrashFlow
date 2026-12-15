@@ -277,11 +277,6 @@ def test_requeue_clears_handler_data(store):
     assert store.save_checkpoint("a", token, {"stage": "draft"})
     assert store.request_approval("a", token, "publish")
     assert store.approve("a", "publish")
-    store.db.execute(
-        "INSERT INTO uncertain_effects(task_id, effect, details, started_at, fencing_token)"
-        " VALUES ('a', 'publish', '{}', 1, ?)",
-        (token,),
-    )
     assert store.requeue("a") == 1
     assert store.load_checkpoint("a") == {}
     assert store.approvals("a") == []
@@ -290,6 +285,28 @@ def test_requeue_clears_handler_data(store):
     assert row.state == "pending"
     assert row.attempt == 0
     assert row.reclaims == 0
+
+
+def test_requeue_refuses_an_open_effect_and_keeps_state(store):
+    from crashflow.errors import InvalidTask
+
+    store.add_task(spec("a"))
+    claim = store.claim("w1")[0]
+    token = claim.fencing_token
+    assert store.save_checkpoint("a", token, {"stage": "draft"})
+    assert store.request_approval("a", token, "publish")
+    assert store.approve("a", "publish")
+    store.db.execute(
+        "INSERT INTO uncertain_effects(task_id, effect, details, started_at, fencing_token)"
+        " VALUES ('a', 'publish', '{}', 1, ?)",
+        (token,),
+    )
+    with pytest.raises(InvalidTask, match="uncertain-effect"):
+        store.requeue("a")
+    assert store.get_task("a").state == "pending"
+    assert store.load_checkpoint("a") == {"stage": "draft"}
+    assert store.approvals("a")[0]["decision"] == "approved"
+    assert [e["effect"] for e in store.uncertain_effects("a")] == ["publish"]
 
 
 def test_approval_publish_verifies_confirmed_checkpoint_before_saving_draft(store, clock, tmp_path):
@@ -344,6 +361,9 @@ def test_approval_is_bound_to_action_and_exact_content(store):
         is None
     )
     assert store.approval_decision("a", "delete", details=details) is None
+    # Omitted details means {}, never a wildcard.
+    assert store.approval_decision("a", "publish") is None
+    assert store.approval_decision("a", "publish", details={}) is None
 
     # Same action with changed content requires a fresh human decision.
     second = store.claim("w2")[0]
@@ -357,6 +377,18 @@ def test_approval_is_bound_to_action_and_exact_content(store):
     assert store.approve("a", "publish") is True
     assert store.approval_decision("a", "publish", details=changed) == "approved"
     assert store.approval_decision("a", "publish", details=details) is None
+    assert store.verify() == []
+
+
+def test_approval_bound_to_action_and_exact_content_with_empty_details(store):
+    store.add_task(spec("a"))
+    claim = store.claim("w1")[0]
+    assert store.request_approval("a", claim.fencing_token, "publish") is True
+    assert store.approvals("a")[0]["details"] == {}
+    assert store.approve("a", "publish") is True
+    assert store.approval_decision("a", "publish") == "approved"
+    assert store.approval_decision("a", "publish", details={}) == "approved"
+    assert store.approval_decision("a", "publish", details={"text": "other"}) is None
     assert store.verify() == []
 
 
@@ -394,6 +426,52 @@ def test_changed_content_requires_fresh_approval_in_worker(store, clock):
     grants = [e for e in store.events(task_id="post") if e["event"] == "approval_granted"]
     assert len(grants) == 2
     assert store.verify() == []
+
+
+def test_approval_request_after_cancel_wins_over_parking(store):
+    store.add_task(spec("a"))
+    store.add_task(spec("b", deps=["a"]))
+    claim = store.claim("w1")[0]
+    assert store.cancel("a") == "cancel_requested"
+    assert store.request_approval("a", claim.fencing_token, "publish") is False
+    assert store.get_task("a").state == "cancelled"
+    assert store.approvals("a") == []
+    assert store.get_task("b").state == "blocked"
+    assert store.verify() == []
+
+
+def test_approve_and_deny_do_not_commit_when_task_left_awaiting(store):
+    store.add_task(spec("a"))
+    store.add_task(spec("b"))
+    a = store.claim("w1")[0]
+    assert store.request_approval("a", a.fencing_token, "publish")
+    store.db.execute("UPDATE tasks SET state = 'pending' WHERE id = 'a'")
+    assert store.approve("a", "publish") is False
+    assert store.approvals("a")[0]["decision"] == "pending"
+    assert store.get_task("a").state == "pending"
+
+    store.db.execute("UPDATE tasks SET state = 'running', owner = 'w1' WHERE id = 'a'")
+    claim = store.claim("w1")[0]
+    assert claim.id == "b"
+    assert store.request_approval("b", claim.fencing_token, "publish")
+    store.db.execute("UPDATE tasks SET state = 'pending' WHERE id = 'b'")
+    assert store.deny("b", "publish") is False
+    assert store.approvals("b")[0]["decision"] == "pending"
+    assert store.get_task("b").state == "pending"
+
+
+def test_verify_detects_cancel_flag_on_parked_states(store):
+    store.add_task(spec("a"))
+    store.add_task(spec("b"))
+    claim = store.claim("w1")[0]
+    assert store.request_approval("a", claim.fencing_token, "publish")
+    store.db.execute("UPDATE tasks SET cancel_requested = 1 WHERE id = 'a'")
+    assert {"kind": "awaiting_approval_with_cancel_flag", "task_id": "a"} in store.verify()
+
+    claim = store.claim("w1")[0]
+    assert store.mark_unknown("b", claim.fencing_token, "page unreadable")
+    store.db.execute("UPDATE tasks SET cancel_requested = 1 WHERE id = 'b'")
+    assert {"kind": "unknown_with_cancel_flag", "task_id": "b"} in store.verify()
 
 
 def test_default_registry_has_no_accidental_agent_handlers():

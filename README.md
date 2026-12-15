@@ -35,7 +35,7 @@ independent worker processes, with automatic recovery when any of them dies.
 ## Quick start
 
 ```bash
-python -m pip install crashflow==0.2.0a0   # or: pip install -e . from a clone
+python -m pip install crashflow==0.2.0a1   # or: pip install -e . from a clone
 
 python -m crashflow init
 python -m crashflow add --id a --type compute --payload '{"iterations": 5000}'
@@ -165,7 +165,7 @@ All 13 audit checks pass (`ok: true`): `no_lost_tasks`, `all_tasks_terminal`,
 `lock_injection_happened` — the last two fail the run if the chaos could not be
 injected at all, so a pass is not vacuous.
 
-The test suite is **350 tests**, all passing (`python -m pytest`, ≈ 150 s).
+The test suite is **372 tests**, all passing (`python -m pytest`, ≈ 150 s).
 The same chaos harness runs on every push in GitHub Actions on
 `ubuntu-latest`; its report is uploaded as the `loadtest-report` artifact.
 

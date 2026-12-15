@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 
 from crashflow.context import ExecutionContext
-from crashflow.errors import HandlerError, UncertainOutcome
+from crashflow.errors import HandlerError, LeaseLost, UncertainOutcome
 
 # ------------------------------------------------------------------ fake site
 
@@ -232,6 +232,21 @@ def noisy_handler(ctx: ExecutionContext) -> dict:
     ctx.note("from_child", True)
     ctx.save_state({"noisy": True})
     return {"ok": True}
+
+
+def catch_lease_lost_and_continue(ctx: ExecutionContext) -> dict:
+    """Try to swallow LeaseLost from a fenced write and keep doing side effects."""
+    side_file = str(ctx.payload["side_file"])
+    _signal_ready(ctx)
+    go_file = ctx.payload.get("go_file")
+    while not (go_file and os.path.exists(go_file)):
+        time.sleep(0.01)
+    try:
+        ctx.save_state({"stage": "after_fence"})
+    except LeaseLost:
+        pass
+    Path(side_file).write_text("continued", encoding="utf-8")
+    return {"continued": True}
 
 
 def hang_forever_isolated(ctx: ExecutionContext) -> dict:

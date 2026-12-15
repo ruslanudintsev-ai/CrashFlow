@@ -424,6 +424,38 @@ def test_a_timed_out_handler_cannot_complete_the_task_later(live_store, registry
     assert "completion_fenced_out" in events or "lease_lost" in events
 
 
+def test_timeout_is_retried_after_a_transient_store_error(live_store, registry, monkeypatch):
+    import sqlite3
+
+    live_store.add_task(spec("t", "noop", max_attempts=1, timeout_ms=10))
+    worker = Worker(live_store, registry, _config("w1"))
+    claim = live_store.claim("w1")[0]
+    inflight = worker._track(claim)
+    inflight.started_monotonic -= 60
+    real_fail = live_store.fail
+    calls: list[int] = []
+
+    def flaky_fail(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real_fail(*args, **kwargs)
+
+    monkeypatch.setattr(live_store, "fail", flaky_fail)
+    with pytest.raises(sqlite3.OperationalError):
+        worker._heartbeat_once()
+    assert inflight.timed_out is False
+    assert inflight.lease.lost is False
+    assert worker.stats.timeouts == 0
+    assert live_store.get_task("t").state is TaskState.RUNNING
+
+    worker._heartbeat_once()
+    assert inflight.timed_out is True
+    assert inflight.lease.lost is True
+    assert worker.stats.timeouts == 1
+    assert live_store.get_task("t").state is TaskState.FAILED
+
+
 # ----------------------------------------------------------------- cancellation
 
 
@@ -687,7 +719,7 @@ def test_a_stale_handler_cannot_untrack_the_next_attempt(live_store, registry):
         assert run1_started.wait(5)
         # The operator puts the task back; the worker claims it again while the
         # first handler is still blocked (and ignoring ctx.check()).
-        live_store.requeue("t")
+        live_store.requeue("t", force=True)
         assert run2_started.wait(5)
         release1.set()
         wait_for(
@@ -760,7 +792,7 @@ def test_a_stale_heartbeat_cannot_abort_the_next_attempt(live_store, registry, m
         hb_thread = threading.Thread(target=worker._heartbeat_once, daemon=True)
         hb_thread.start()
         assert hb_entered.wait(5)
-        live_store.requeue("t")
+        live_store.requeue("t", force=True)
         assert run2_started.wait(5)
         release1.set()
         hb_proceed.set()
@@ -818,7 +850,7 @@ def test_each_claimed_attempt_is_executed_once_across_requeues(live_store, regis
         tokens: list[int] = []
         for expected_runs in (1, 2, 3, 4):
             if expected_runs > 1:
-                live_store.requeue("t")
+                live_store.requeue("t", force=True)
             wait_for(
                 lambda n=expected_runs: live_store.get_task("t").runs == n
                 and current_token() not in tokens,

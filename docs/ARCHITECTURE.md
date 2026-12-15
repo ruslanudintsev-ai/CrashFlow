@@ -279,34 +279,43 @@ the event log.
   upserts it under the current token and raises `LeaseLost` if fenced out.
   `claim()` LEFT JOINs it so the next attempt (retry, crash reclaim, approval
   resume, unknown-resolution retry) restores `ctx.state`. Terminal
-  transitions, denial, `requeue()` and cancel clear it.
+  transitions, denial, cancel and an allowed `requeue()` clear it. Presence is
+  checked by row existence (`has_checkpoint`), so a stored `{}` still counts.
 * **`uncertain_effects`** — one marker per `(task_id, effect)` opened by
   `ctx.begin_uncertain_effect` and deleted by `ctx.end_uncertain_effect`.
   While a marker remains open, a retryable `fail()`, a lease-expiry reclaim, a
   shutdown release or `UncertainOutcome` moves the task to `unknown`
   (owner/lease/fencing cleared, no attempt consumed, `outcome_unknown` event)
   instead of returning it to `pending`. `pending_deps` of dependents is not
-  released, so dependents wait. `resolve_unknown()` is the only exit: it
-  transitions to `succeeded` (unblock dependents), `failed` (block) or
-  `pending` (delete markers, keep checkpoint).
-  `end_uncertain_effect(effect, checkpoint=...)` deletes the marker and upserts
-  the confirmed checkpoint in the **same** fenced transaction (and emits one
-  `uncertain_effect_end` event). A crash therefore either leaves the marker
-  open (parked `unknown`) or leaves the confirmed checkpoint durable; there is
-  no window where the marker is closed but the confirmation is not recorded.
-  Calling `end_uncertain_effect` without a checkpoint still has that window
-  and is only appropriate when the action was definitively rejected.
+  released, so dependents wait. An `unknown` task can only be resolved
+  explicitly: `resolve_unknown()` transitions to `succeeded` (unblock
+  dependents), `failed` (block) or `pending` (delete markers, clear
+  `cancel_requested`/`error`, keep checkpoint), or `cancel()` abandons it.
+  `requeue()` refuses `unknown` tasks and any target with an open marker.
+  Reclaim parking persists the incremented `reclaims` counter in the same
+  update. `end_uncertain_effect(effect, checkpoint=...)` deletes the marker and
+  upserts the confirmed checkpoint in the **same** fenced transaction (and
+  emits one `uncertain_effect_end` event). A crash therefore either leaves the
+  marker open (parked `unknown`) or leaves the confirmed checkpoint durable;
+  there is no window where the marker is closed but the confirmation is not
+  recorded. Calling `end_uncertain_effect` without a checkpoint still has that
+  window and is only appropriate when the action was definitively rejected.
 * **`approvals`** — one row per `(task_id, action)` with canonical JSON
   `details`, `decision`, `reason`. `request_approval` moves the task to
   `awaiting_approval`, clears owner/lease/fencing so the worker slot is freed,
-  and records `approval_requested`. `approve()` returns it to `pending` keeping
-  the checkpoint; `deny()` cancels it, clears task data and blocks dependents.
-  `verify()` reports an awaiting task with no pending approval row. Decisions
-  are bound to the action **and** the canonical JSON of `details`:
-  `approval_decision(task_id, action, details=...)` returns no decision when
-  the requested content differs, and `request_approval` resets any previous
-  non-pending decision to `pending` so changed content always needs fresh
-  human review.
+  and records `approval_requested`; if the running task has `cancel_requested`
+  set, the cancellation wins and the task becomes `cancelled` instead.
+  `approve()` validates task and approval states before changing either,
+  returns it to `pending` clearing `cancel_requested`/`error` while keeping the
+  checkpoint; `deny()` cancels it, clears task data and blocks dependents;
+  neither commits a partial decision on a state mismatch. `verify()` reports
+  an awaiting task with no pending approval row and cancel-flagged parked
+  states. Decisions are bound to the action **and** the canonical JSON of
+  `details`; omitted `details` canonicalise to `{}` everywhere (in-process and
+  isolated), `approval_decision(task_id, action, details=...)` always compares
+  content and returns no decision on a mismatch, and `request_approval` resets
+  any previous non-pending decision to `pending` so changed content always
+  needs fresh human review.
 * **Event log privacy.** Every event `detail` is structural metadata only:
   task/worker ids, action/effect names, fixed reason codes (`handler_failed`,
   `lease_expired`, `released`, `uncertain_outcome`, `max_reclaims`, …), counts

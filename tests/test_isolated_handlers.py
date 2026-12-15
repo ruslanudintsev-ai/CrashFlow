@@ -483,3 +483,51 @@ def test_isolated_approval_crash_after_publish_resumes_verified(live_store, tmp_
     kinds = [e["event"] for e in live_store.events(task_id="post")]
     assert "outcome_unknown" not in kinds
     assert live_store.verify() == []
+
+
+def test_fenced_child_write_kills_child_instead_of_letting_it_continue(live_store, tmp_path):
+    import time
+
+    from crashflow.models import TaskState
+
+    registry = HandlerRegistry()
+    registry.register_isolated("fenced", "tests.agent_handlers:catch_lease_lost_and_continue")
+    ready = tmp_path / "ready"
+    go = tmp_path / "go"
+    side = tmp_path / "side-effect"
+    live_store.add_task(
+        spec(
+            "t",
+            "fenced",
+            payload={
+                "side_file": str(side),
+                "ready_file": str(ready),
+                "go_file": str(go),
+            },
+        )
+    )
+    with running_worker(live_store, registry, heartbeat_ms=10**9, lease_ms=30_000) as worker:
+        wait_for(ready.exists, timeout=10, what="isolated child to start")
+        live_store.db.write(
+            lambda conn: conn.execute(
+                "UPDATE tasks SET fencing_token = fencing_token + 100 WHERE id = 't'"
+            )
+        )
+        go.write_text("go", encoding="utf-8")
+        wait_for(
+            lambda: worker.stats.lease_lost >= 1,
+            timeout=10,
+            what="the fenced write to be detected",
+        )
+        time.sleep(0.2)
+        assert not side.exists(), "the child swallowed LeaseLost and kept running"
+        assert live_store.get_task("t").state is TaskState.RUNNING
+
+    live_store.db.write(
+        lambda conn: conn.execute(
+            "UPDATE tasks SET lease_expires_at = 1 WHERE id = 't'"
+        )
+    )
+    assert live_store.reclaim_expired() == 1
+    assert live_store.get_task("t").state is TaskState.PENDING
+    assert live_store.verify() == []

@@ -272,11 +272,14 @@ class ExecutionContext:
         slot is released and :class:`ApprovalPending` unwinds the handler. After
         :meth:`TaskStore.approve` the task is claimed again (possibly by another
         worker) and calls to ``require_approval`` for the same ``action`` return
-        immediately. A refusal raises :class:`ApprovalDenied`.
+        immediately. A refusal raises :class:`ApprovalDenied`. Omitted
+        ``details`` is canonicalised to ``{}`` and is always part of the
+        binding compared against the stored approval.
         """
         self.check()
         if self._store is None:
             raise HandlerError("approvals require a handler context bound to a store")
+        details = details or {}
         decision = self._store.approval_decision(self.task_id, action, details=details)
         if decision == "approved":
             return

@@ -104,12 +104,61 @@ def test_reclaim_expired_with_unresolved_effect_parks_unknown(store, clock):
     assert row.state == "unknown"
     assert row.owner is None
     assert row.fencing_token is None
+    assert row.reclaims == 1
     # The crashed owner's marker stays until a human resolves it.
     assert [e["effect"] for e in store.uncertain_effects("t")] == ["publish"]
     event = [e for e in store.events(task_id="t") if e["event"] == "outcome_unknown"][0]
     assert event["detail"]["reason"] == "lease_expired"
     assert event["detail"]["effects"] == ["publish"]
+    assert event["detail"]["reclaims"] == 1
     assert store.reclaim_expired() == 0
+    assert store.verify() == []
+
+
+def test_mark_unknown_after_cancel_transitions_to_cancelled(store):
+    store.add_task(spec("t"))
+    store.add_task(spec("d", deps=["t"]))
+    claim = store.claim("w1")[0]
+    assert store.cancel("t") == "cancel_requested"
+    assert store.mark_unknown("t", claim.fencing_token, "page state unreadable") is False
+    assert store.get_task("t").state == "cancelled"
+    assert store.get_task("d").state == "blocked"
+    assert store.verify() == []
+
+
+def test_resolve_unknown_retry_clears_cancel_flag_and_stale_error(store):
+    store.add_task(spec("t"))
+    claim = store.claim("w1")[0]
+    assert store.mark_unknown("t", claim.fencing_token, "page state unreadable")
+    store.db.execute(
+        "UPDATE tasks SET cancel_requested = 1, error = 'stale' WHERE id = 't'"
+    )
+    assert store.resolve_unknown("t", outcome="retry") == "pending"
+    row = store.get_task("t")
+    assert row.state == "pending"
+    assert row.cancel_requested == 0
+    assert row.error is None
+    assert store.verify() == []
+    assert store.claim("w2") != []
+
+
+def test_requeue_refuses_unknown_and_running_without_force(store):
+    store.add_task(spec("t"))
+    claim = store.claim("w1")[0]
+    with pytest.raises(InvalidTask, match="running"):
+        store.requeue("t")
+    assert store.get_task("t").state == "running"
+    assert store.mark_unknown("t", claim.fencing_token, "page state unreadable")
+    with pytest.raises(InvalidTask, match="unknown"):
+        store.requeue("t")
+    assert store.get_task("t").state == "unknown"
+    assert store.claim("w2") == []
+
+    store.add_task(spec("u"))
+    other = store.claim("w2")[0]
+    assert store.requeue("u", force=True) == 1
+    assert store.get_task("u").state == "pending"
+    assert other.fencing_token > 0
     assert store.verify() == []
 
 

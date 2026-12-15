@@ -227,7 +227,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         if args.task:
             task = store.get_task(args.task)
             detail = task.to_dict()
-            detail["has_checkpoint"] = bool(store.load_checkpoint(args.task))
+            detail["has_checkpoint"] = store.has_checkpoint(args.task)
             detail["approvals"] = store.approvals(args.task)
             detail["uncertain_effects"] = store.uncertain_effects(args.task)
             _print(detail, as_json=True)
@@ -294,7 +294,7 @@ def cmd_cancel(args: argparse.Namespace) -> int:
 def cmd_requeue(args: argparse.Namespace) -> int:
     db, store = _open_store(args)
     try:
-        count = store.requeue(args.id, reason=args.reason)
+        count = store.requeue(args.id, reason=args.reason, force=args.force)
         print(json.dumps({"id": args.id, "reset": count}))
         return 0
     finally:
@@ -496,6 +496,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p)
     p.add_argument("id")
     p.add_argument("--reason", default="requeued by operator")
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="allow resetting a running task (unsafe for in-flight non-idempotent effects)",
+    )
     p.set_defaults(func=cmd_requeue)
 
     p = sub.add_parser("approve", help="grant a pending approval request")

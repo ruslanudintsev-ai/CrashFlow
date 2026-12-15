@@ -157,7 +157,10 @@ on systems CrashFlow does not control.
   only when absence (or independent repeat-safety) is established. Until then
   the task and its dependents wait. Tasks using a cooperative idempotent
   receiver instead follow normal retry/recovery: they can safely repeat the
-  same keyed request without entering `unknown`.
+  same keyed request without entering `unknown`. `requeue()` refuses `unknown`
+  tasks and any target with an open marker; forcing a `requeue` of a `running`
+  task fences the old worker only at its next heartbeat/write and is unsafe for
+  in-flight non-idempotent effects.
 * **Fencing is not stopping.** A fencing token prevents a stale worker from
   writing task state; it does not stop, recall or undo an external action that
   was already sent. Force-killing an isolated handler child stops the local

@@ -438,6 +438,39 @@ def test_durability_choices_are_accepted(tmp_path, durability):
     assert db.exists()
 
 
+def test_status_reports_an_empty_checkpoint_as_present(tmp_path):
+    db = tmp_path / "cf.db"
+    run_cli("init", db=db)
+    run_cli("add", "--id", "a", "--type", "noop", db=db)
+    database = Database(db)
+    try:
+        store = TaskStore(database)
+        claim = store.claim("w1")[0]
+        assert store.save_checkpoint("a", claim.fencing_token, {})
+    finally:
+        database.close()
+    _, out, _ = run_cli("status", "--task", "a", db=db)
+    detail = json.loads(out)
+    assert detail["has_checkpoint"] is True
+
+
+def test_requeue_running_requires_force(tmp_path):
+    db = tmp_path / "cf.db"
+    run_cli("init", db=db)
+    run_cli("add", "--id", "a", "--type", "noop", db=db)
+    database = Database(db)
+    try:
+        TaskStore(database).claim("w1")
+    finally:
+        database.close()
+    _, _, err = run_cli("requeue", "a", db=db, expect=2)
+    assert "force" in err
+    _, out, _ = run_cli("requeue", "a", "--force", db=db)
+    assert json.loads(out)["reset"] == 1
+    _, out, _ = run_cli("status", "--task", "a", db=db)
+    assert json.loads(out)["state"] == "pending"
+
+
 def test_duration_ms_bounds_a_run(tmp_path):
     db = tmp_path / "cf.db"
     run_cli("init", db=db)
