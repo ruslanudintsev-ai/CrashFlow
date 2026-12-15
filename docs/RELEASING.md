@@ -58,6 +58,10 @@ that is already on PyPI cannot be uploaded again; bump the version instead.
 `0.1.0a0` was published on 2026-12-15 through `publish.yml`
 (`workflow_dispatch`): <https://pypi.org/project/crashflow/0.1.0a0/>.
 
+`0.2.0a0` was published on 2026-12-15 through `publish.yml`, triggered by the
+GitHub prerelease `v0.2.0-alpha`:
+<https://pypi.org/project/crashflow/0.2.0a0/>.
+
 ```bash
 python -m pip install --upgrade crashflow==<version>
 crashflow --version
