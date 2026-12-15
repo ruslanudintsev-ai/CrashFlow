@@ -387,8 +387,9 @@ class Worker:
             except UncertainOutcome as exc:
                 # The handler itself declared that an external action may or may
                 # not have happened. Never retry blindly: park for reconciliation.
+                # ``exc.details`` is intentionally not copied into the event log.
                 inflight.lease.mark_lost()
-                self._park_unknown_after_error(claim, worker_id, str(exc), exc.details)
+                self._park_unknown_after_error(claim, worker_id, str(exc))
                 return
             except PermanentError as exc:
                 self.stats.failed += 1
@@ -440,18 +441,14 @@ class Worker:
             self._untrack(claim.id, inflight)
 
     def _park_unknown_after_error(
-        self, claim: ClaimedTask, worker_id: str, reason: str, extra: dict | None = None
+        self, claim: ClaimedTask, worker_id: str, reason: str
     ) -> None:
-        details = dict(extra or {})
-        effects = [item["effect"] for item in self.store.uncertain_effects(claim.id)]
-        if effects:
-            details.setdefault("effects", effects)
         parked = self.store.mark_unknown(
             claim.id,
             claim.fencing_token,
             reason,
             worker_id=worker_id,
-            details=details or None,
+            code="uncertain_outcome",
         )
         if parked:
             self.stats.unknown += 1
@@ -614,17 +611,26 @@ class Worker:
                 raise LeaseLost(f"lease for task {claim.id!r} was lost")
             return None
         if op == "end_effect":
-            if not self.store.end_uncertain_effect(
-                claim.id,
-                claim.fencing_token,
-                str(msg.get("effect", "")),
-                worker_id=worker_id,
-            ):
+            kwargs: dict[str, Any] = {}
+            if "state" in msg:
+                kwargs["checkpoint"] = msg.get("state")
+            try:
+                ended = self.store.end_uncertain_effect(
+                    claim.id,
+                    claim.fencing_token,
+                    str(msg.get("effect", "")),
+                    **kwargs,
+                    worker_id=worker_id,
+                )
+            except (TypeError, ValueError) as exc:
+                raise HandlerError(f"checkpoint is not JSON-serialisable: {exc}") from exc
+            if not ended:
                 raise LeaseLost(f"lease for task {claim.id!r} was lost")
             return None
         if op == "require_approval":
             action = str(msg.get("action", ""))
-            decision = self.store.approval_decision(claim.id, action)
+            details = msg.get("details") or {}
+            decision = self.store.approval_decision(claim.id, action, details=details)
             if decision == "approved":
                 return None
             if decision == "denied":
@@ -633,7 +639,7 @@ class Worker:
                 claim.id,
                 claim.fencing_token,
                 action,
-                details=msg.get("details") or {},
+                details=details,
                 requested_by=worker_id,
                 worker_id=worker_id,
             ):

@@ -150,8 +150,7 @@ def browser_publish(ctx: ExecutionContext) -> dict:
         site_publish(site_db, text)
         _signal_ready(ctx)
         _wait_for_go(ctx, ctx.payload.get("go_file"))
-        ctx.end_uncertain_effect("publish")
-        ctx.save_state({"publish_confirmed": True, "text": text})
+        ctx.end_uncertain_effect("publish", {"publish_confirmed": True, "text": text})
         return {"published": True}
 
     if mode == "hang_before_publish":
@@ -169,8 +168,12 @@ def browser_publish(ctx: ExecutionContext) -> dict:
         os._exit(137)
 
     site_publish(site_db, text)
-    ctx.end_uncertain_effect("publish")
-    ctx.save_state({"publish_confirmed": True, "text": text})
+    # Closing the marker and recording the confirmed state is one atomic
+    # fenced write, so a crash cannot land between the two.
+    ctx.end_uncertain_effect("publish", {"publish_confirmed": True, "text": text})
+    if mode == "crash_after_end" and ctx.runs == 1:
+        _write_pid(ctx)
+        os._exit(137)
     return {"published": True, "text": text}
 
 
@@ -178,16 +181,27 @@ def approval_publish(ctx: ExecutionContext) -> dict:
     """Save a draft, wait for human approval, then publish exactly once."""
     site_db = str(ctx.payload["site_db"])
     text = str(ctx.payload["text"])
+    mode = str(ctx.payload.get("mode", "ok"))
     ctx.check()
     draft = ctx.state.get("draft", text)
+    # Verification comes before any checkpoint write: a retry after a confirmed
+    # publish must never overwrite the confirmed state with a draft.
+    if ctx.state.get("publish_confirmed"):
+        if site_verify(site_db, text):
+            return {"published": True, "verified": True, "draft": draft}
+        raise UncertainOutcome(
+            "checkpoint says published but the post is not visible", {"text": text}
+        )
     ctx.save_state({"draft": draft, "stage": "draft"})
     ctx.require_approval("publish", {"text": text})
-    if ctx.state.get("publish_confirmed") and site_verify(site_db, text):
-        return {"published": True, "verified": True, "draft": draft}
     ctx.begin_uncertain_effect("publish", {"text": text})
     site_publish(site_db, text)
-    ctx.end_uncertain_effect("publish")
-    ctx.save_state({"draft": draft, "stage": "published", "publish_confirmed": True})
+    ctx.end_uncertain_effect(
+        "publish", {"draft": draft, "stage": "published", "publish_confirmed": True}
+    )
+    if mode == "crash_after_publish":
+        _write_pid(ctx)
+        os._exit(137)
     return {"published": True, "draft": draft}
 
 

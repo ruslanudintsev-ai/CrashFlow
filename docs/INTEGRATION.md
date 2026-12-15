@@ -54,6 +54,21 @@ Added for integration (all additive, schema v2 migrates v1 databases in place):
 No existing feature was duplicated: retries, leases, timeouts, dependencies and
 external calls keep working as before.
 
+The `0.2.0-alpha` audit hardened four edges of the same contract:
+
+* `ctx.end_uncertain_effect(effect, state)` closes the marker and persists the
+  confirmed checkpoint in **one fenced transaction**, removing the crash window
+  between "the action succeeded" and "the checkpoint records it";
+* approval decisions are bound to the action **and** the canonical JSON of its
+  exact `details`; changed content resets the request to `pending` for fresh
+  human review;
+* the reference `approval_publish` handler verifies a confirmed checkpoint
+  before saving draft state, so recovery can never overwrite "published" with
+  "draft";
+* the event log stores structural metadata only — no error text,
+  `UncertainOutcome.details`, checkpoint/approval/effect details or operator
+  reasons — verified by canary tests.
+
 ---
 
 ## 3. Public API
@@ -159,7 +174,8 @@ Methods:
   task state).
 * `ctx.save_state(state=None)` / `ctx.state` — durable checkpoint (§5).
 * `ctx.begin_uncertain_effect(name, details=None)` /
-  `ctx.end_uncertain_effect(name)` — marker around a non-idempotent action (§6).
+  `ctx.end_uncertain_effect(name, state=None)` — marker around a non-idempotent
+  action; passing `state` atomically saves the confirmed checkpoint (§6).
 * `ctx.require_approval(action, details=None)` — human gate (§8).
 * `ctx.call_external(operation, params, suffix="")` — idempotent external call
   through the configured `ExternalClient` (stable key derived from the task,
@@ -172,7 +188,7 @@ Methods:
 | --- | --- |
 | any ordinary exception / `HandlerError` | retry with backoff up to `max_attempts`; if an uncertain-effect marker is open, the task is parked `unknown` instead |
 | `PermanentError` | terminal `failed`, dependents `blocked`. **Only use when no external consequence can be uncertain**; a permanent failure clears markers and checkpoints |
-| `UncertainOutcome(reason, details)` | parks the task `unknown` immediately (no retry) |
+| `UncertainOutcome(reason, details)` | parks the task `unknown` immediately (no retry). `reason` is stored on the local task row as its error; `details` is never persisted or written to the event log |
 | `ApprovalDenied` | only raised by `require_approval` when a human denied |
 | `LeaseLost` / `TaskCancelled` | stop work and return; the worker already knows |
 
@@ -196,14 +212,20 @@ def publish(ctx):
     ctx.begin_uncertain_effect("publish", {"text": text})
     ctx.save_state({"publish_started": True, "text": text})
     submit_post(site_db, text)                            # non-idempotent!
-    ctx.end_uncertain_effect("publish")                   # only once outcome is known
-    ctx.save_state({"publish_confirmed": True, "text": text})
+    # Atomic fenced write: close the marker AND save the confirmed state.
+    ctx.end_uncertain_effect(
+        "publish", {"publish_confirmed": True, "text": text}
+    )
     return {"published": True}
 ```
 
-`tests/agent_handlers.py` contains the full reference implementation used by the
-test suite, with modes for crash-before, crash-after-publish, hang before/after,
-uncertain outcome, approval and checkpointed page walking.
+Never split the confirmed checkpoint into a separate `save_state()` after
+`end_uncertain_effect()`: a crash in between would retry with the marker closed
+but without the "published" note. Pass the confirmed state to
+`end_uncertain_effect` instead; `tests/agent_handlers.py` contains the full
+reference implementation used by the test suite, with modes for crash-before,
+crash-after-publish, crash-right-after-end, hang before/after, uncertain
+outcome, approval and checkpointed page walking.
 
 ---
 
@@ -219,6 +241,17 @@ uncertain outcome, approval and checkpointed page walking.
 * `ctx.save_state()` requires a store-bound context (always true inside a
   worker); constructing `ExecutionContext` manually without a store raises
   `HandlerError`.
+* `ctx.end_uncertain_effect("publish", confirmed_state)` deletes the marker and
+  upserts the confirmed checkpoint in the same fenced transaction. A crash
+  before it leaves the marker open (task parks `unknown`); a crash after it
+  finds the confirmed checkpoint already durable (next attempt verifies). This
+  removes the old crash window between `end_uncertain_effect()` and a separate
+  `save_state()`. Closing the marker without passing `state` still has that
+  window — pass the confirmed state whenever the outcome is known.
+* On recovery, verify a confirmed checkpoint **before** writing any draft or
+  intermediate state. The reference `approval_publish()` checks
+  `publish_confirmed` and the external page first; overwriting a confirmed
+  checkpoint with draft state would republish.
 * Checkpoints are stored locally in the `checkpoints` table, never in the event
   log, and are deleted when the task reaches `succeeded`, `failed` or
   `cancelled`, when a task is denied, or when `store.requeue()` resets it.
@@ -238,8 +271,18 @@ non-idempotent action, bracket it with a marker:
 ```python
 ctx.begin_uncertain_effect("publish", {"text": text})
 # ... perform the action ...
-ctx.end_uncertain_effect("publish")
+# Outcome is now known: close the marker and record the confirmation atomically.
+ctx.end_uncertain_effect(
+    "publish", {"publish_confirmed": True, "text": text}
+)
 ```
+
+Passing the confirmed state is what closes the crash window: the marker
+deletion and checkpoint upsert are one conditional fenced write. A crash
+before it leaves the marker open and parks `unknown`; a crash after it leaves
+the confirmed checkpoint in place so the retry verifies instead of reposting.
+A real child-process test (`crash_after_end`) kills the process immediately
+after this write and asserts exactly one publication.
 
 While a marker is open, CrashFlow will not retry the task:
 
@@ -282,8 +325,12 @@ If the handler closes the marker with `end_uncertain_effect()` before failing
 * A stale worker can never write task state (fencing on every write).
 * A task whose non-idempotent action was in flight when anything went wrong is
   parked `unknown`, not retried.
+* `end_uncertain_effect(effect, state)` makes closing the marker and saving the
+  confirmed checkpoint one atomic fenced write, so a crash cannot land between
+  "action confirmed" and "checkpoint says so".
 * Checkpoints, approvals and markers are cleaned up on terminal transitions and
-  never appear in the event log (only names/counts appear).
+  their contents never appear in the event log (only structural metadata such
+  as names, fixed reason codes and counters appears).
 
 **Does not:**
 
@@ -319,11 +366,21 @@ ctx.require_approval("publish", {"text": text})   # details are for the operator
   `cancelled`, checkpoint/approvals/markers cleared, dependents `blocked`.
 * `require_approval` raises `ApprovalDenied` when it sees a denied decision.
 * CLI: `python -m crashflow approve|deny ID ACTION [--reason ...]`.
-* Approvals are per `(task_id, action)`, so one task can gate several steps.
+* Approval decisions are per `(task_id, action)` **and** the canonical JSON of
+  the `details` passed to `require_approval`. An approval granted for content A
+  or destination A never authorises content B or destination B under the same
+  action name: on a mismatch the previous decision is ignored and the request
+  is reset to `pending` for fresh human review. Put the exact operation,
+  destination and a stable content identifier/digest into `details`; keep them
+  deterministic so an identical request matches its own approval.
+* Operator `reason` strings are kept only on local rows (approval/task error);
+  they are never written to the event log.
 
 The approval decision must be made on **verified facts**, not on an unverified
 checkpoint: an operator approving `publish` after a crash should first check
-whether the post already exists (see the reference handler).
+whether the post already exists (see the reference handler). On resume, check
+the confirmed checkpoint and verify external state *before* saving any draft
+state.
 
 ---
 
@@ -364,8 +421,9 @@ CrashFlow's control. That is exactly why non-idempotent actions must use the
 marker/`unknown`/verification pattern of §6:
 
 * kill during an open marker → task parks `unknown`, never retried;
-* kill after `end_uncertain_effect` → marker closed, retry is safe because the
-  handler already knows the outcome (its checkpoint/verification handles it).
+* kill after `end_uncertain_effect(effect, state)` → marker closed and the
+  confirmed checkpoint is already durable in the same transaction, so retry is
+  safe because the handler verifies it.
 
 Limits of force-stop, stated honestly:
 
@@ -383,21 +441,26 @@ Limits of force-stop, stated honestly:
 ## 10. Privacy rules for handlers
 
 CrashFlow persists task payloads, checkpoints, approval details, uncertain
-effect details, error strings and results in its database and error strings in
-the event log. Therefore:
+effect details, error strings and results in its local database. The **event
+log** is stricter and records structural metadata only. Therefore:
 
 * Never put passwords, API keys, cookies, session tokens, personal data or
   private links into `payload`, `ctx.state`/`save_state`, approval `details`,
-  uncertain-effect `details`, exception messages or results.
+  uncertain-effect `details`, exception messages or results — they are stored
+  unencrypted in the SQLite file and visible via `status --task`.
 * Only opaque local credentials typed by the agent itself (e.g. WebHands
   `type_secret`) may touch secret values; secret values must never be sent to
   CrashFlow.
-* Event log entries contain only names, states, counts and error strings —
-  never checkpoint contents, approval details or uncertain-effect details. Tests
-  pin this with a canary string.
-* Approval details and effect details are visible via `status --task` to the
-  local operator; keep them to non-sensitive descriptors such as the action
-  name and a fake/redacted target.
+* Event log entries contain only structural metadata: event names, task/worker
+  ids, action/effect names, fixed reason codes (`handler_failed`,
+  `lease_expired`, `released`, `uncertain_outcome`, `max_reclaims`, …),
+  counts and delays. They never contain handler error strings,
+  `UncertainOutcome.details`, checkpoint/approval/effect details, results or
+  operator reasons. Canary tests assert none of these leak into `events()`.
+* Local task `error`, approval `reason`/`details` and `uncertain_effects`
+  details are for the operator (`status --task`) and reconciliation only; treat
+  them as non-sensitive descriptors such as the action name and a
+  fake/redacted target.
 * Use fake data in tests; do not connect real accounts until the agent's own
   security tests pass.
 * Protect the SQLite file like any local state file; it is not encrypted.
@@ -411,9 +474,9 @@ that inserts a new row on every publish (`tests/agent_handlers.py`):
 
 | Test file | Covers |
 | --- | --- |
-| `tests/test_checkpoints_approvals.py` | checkpoint fencing/restore/cleanup, retry resume, approval pause/approve/deny/cancel, privacy canary in events |
-| `tests/test_uncertain_effects.py` | fail/timeout/reclaim/release with open marker → `unknown`, no retries, resolve succeeded/failed/retry, `UncertainOutcome`, cleared marker retries normally |
-| `tests/test_isolated_handlers.py` | real child processes: happy path, noisy stdout, proxied external calls, timeout/cancel/lease-loss force kill, approval pause/resume, crash after publish, checkpoint resume after crash |
+| `tests/test_checkpoints_approvals.py` | checkpoint fencing/restore/cleanup, retry resume, approval pause/approve/deny/cancel, approval content binding and changed-content re-approval, confirmed-checkpoint-before-draft recovery, privacy canaries |
+| `tests/test_uncertain_effects.py` | fail/timeout/reclaim/release with open marker → `unknown`, no retries, resolve succeeded/failed/retry, `UncertainOutcome`, cleared marker retries normally, atomic end+checkpoint fencing/validation, event-log privacy canaries |
+| `tests/test_isolated_handlers.py` | real child processes: happy path, noisy stdout, proxied external calls, timeout/cancel/lease-loss force kill, approval pause/resume and content binding, crash after publish, real crash right after atomic end (retry verifies, no duplicate), approval crash recovery, checkpoint resume after crash |
 | `tests/test_agent_integration.py` | CLI end-to-end with worker processes hard-killed mid-publish and mid-page-walk, reaper parking `unknown`, approval round-trip and denial, resolve outcomes |
 
 All four files run in the default CI test step (they are deliberately not
@@ -428,5 +491,7 @@ marked `crash`), and use fake data only.
 * Public symbols are exported from `crashflow/__init__.py`. `TaskStore`,
   `Worker`, `HandlerRegistry`, `ExecutionContext` and the error classes are the
   supported integration surface; internal modules may change before 1.0.
+* `0.2.0-alpha` (`0.2.0a0` on PyPI) is the first release containing this
+  integration surface and the audit hardening above.
 * While on `0.x`, minor versions may still change the CLI and storage schema;
   changes are recorded in [`CHANGELOG.md`](../CHANGELOG.md).

@@ -35,7 +35,7 @@ independent worker processes, with automatic recovery when any of them dies.
 ## Quick start
 
 ```bash
-python -m pip install crashflow==0.1.0a0   # or: pip install -e . from a clone
+python -m pip install crashflow==0.2.0a0   # or: pip install -e . from a clone
 
 python -m crashflow init
 python -m crashflow add --id a --type compute --payload '{"iterations": 5000}'

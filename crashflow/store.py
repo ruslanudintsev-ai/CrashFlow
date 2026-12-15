@@ -38,6 +38,9 @@ from crashflow.retry import RetryPolicy
 
 _SQLITE_MAX_VARIABLES = 900
 
+# Distinguishes "argument not supplied" from an explicit value such as ``{}``.
+_UNSET: Any = object()
+
 # States from which a dependency can never succeed again. A task waiting on
 # one of these can never become runnable, so it must be blocked, not pending.
 _DEAD_STATES = frozenset({"failed", "cancelled", "blocked"})
@@ -144,9 +147,17 @@ class TaskStore:
         error: str,
         *,
         worker_id: str | None = None,
-        detail: dict | None = None,
+        effects: Sequence[str] | None = None,
+        reason: str | None = None,
+        reclaims: int | None = None,
     ) -> bool:
-        """Move a running task to ``unknown`` without scheduling a retry."""
+        """Move a running task to ``unknown`` without scheduling a retry.
+
+        ``error`` (which may contain handler text) is stored only on the task
+        row. The event detail is deliberately limited to structural metadata:
+        a fixed reason code, effect names and counters. Handler error messages,
+        ``UncertainOutcome.details`` and operator reasons never reach events.
+        """
         cur = conn.execute(
             "UPDATE tasks SET state = 'unknown', error = ?, updated_at = ?, owner = NULL,"
             " lease_expires_at = NULL, fencing_token = NULL, next_run_at = 0"
@@ -155,10 +166,19 @@ class TaskStore:
         )
         if cur.rowcount == 0:
             return False
-        payload = {"reason": error}
-        if detail:
-            payload.update(detail)
-        self._event(conn, now, "outcome_unknown", task_id, worker_id, fencing_token, None, payload)
+        if effects is None:
+            effects = self._unresolved_effects(conn, task_id)
+        payload: dict[str, Any] = {}
+        if reason is not None:
+            payload["reason"] = reason
+        if effects:
+            payload["effects"] = list(effects)
+        if reclaims is not None:
+            payload["reclaims"] = reclaims
+        self._event(
+            conn, now, "outcome_unknown", task_id, worker_id, fencing_token, None,
+            payload or None,
+        )
         return True
 
     # ------------------------------------------------------------------ writes
@@ -717,7 +737,7 @@ class TaskStore:
                     worker_id,
                     fencing_token,
                     None,
-                    {"error": error},
+                    None,
                 )
                 return False
             if row["cancel_requested"]:
@@ -735,7 +755,7 @@ class TaskStore:
                     return False
                 self._event(
                     conn, now, "cancelled", task_id, worker_id, fencing_token, None,
-                    {"reason": "cancelled while failing", "error": error},
+                    {"reason": "cancelled while failing"},
                 )
                 self._clear_task_data(conn, task_id)
                 self._block_dependents(conn, now, task_id, f"dependency {task_id!r} cancelled")
@@ -753,7 +773,8 @@ class TaskStore:
                     fencing_token,
                     message,
                     worker_id=worker_id,
-                    detail={"error": error, "effects": effects},
+                    effects=effects,
+                    reason="handler_failed",
                 )
                 return True
             attempt = row["attempt"] + 1
@@ -775,7 +796,7 @@ class TaskStore:
                     worker_id,
                     fencing_token,
                     attempt,
-                    {"error": error, "permanent": permanent},
+                    {"permanent": permanent},
                 )
                 self._clear_task_data(conn, task_id)
                 self._block_dependents(conn, now, task_id, f"dependency {task_id!r} failed")
@@ -799,7 +820,7 @@ class TaskStore:
                 worker_id,
                 fencing_token,
                 attempt,
-                {"error": error, "delay_ms": delay},
+                {"delay_ms": delay},
             )
             return True
 
@@ -884,7 +905,8 @@ class TaskStore:
                         "worker stopped while external effect outcome was unknown: "
                         + ", ".join(effects),
                         worker_id=worker_id,
-                        detail={"effects": effects, "reason": "released"},
+                        effects=effects,
+                        reason="released",
                     )
                     continue
                 cur = conn.execute(
@@ -966,11 +988,9 @@ class TaskStore:
                         token,
                         "lease expired while external effect outcome was unknown: "
                         + ", ".join(effects),
-                        detail={
-                            "effects": effects,
-                            "reclaims": row["reclaims"] + 1,
-                            "reason": "lease_expired",
-                        },
+                        effects=effects,
+                        reason="lease_expired",
+                        reclaims=row["reclaims"] + 1,
                     ):
                         reclaimed += 1
                     continue
@@ -993,7 +1013,7 @@ class TaskStore:
                             None,
                             token,
                             row["attempt"],
-                            {"error": "lease expired too many times"},
+                            {"permanent": True, "reason": "max_reclaims"},
                         )
                         self._clear_task_data(conn, task_id)
                         self._block_dependents(
@@ -1144,10 +1164,21 @@ class TaskStore:
         fencing_token: int,
         effect: str,
         *,
+        checkpoint: Any = _UNSET,
         worker_id: str | None = None,
     ) -> bool:
-        """Clear the in-flight marker once the external outcome is known."""
+        """Clear the in-flight marker once the external outcome is known.
+
+        When ``checkpoint`` is supplied, closing the marker and persisting the
+        confirmed intermediate state happen in the *same* transaction. That
+        removes the crash window between "the external action succeeded, the
+        marker is closed" and "the checkpoint says so": a crash either leaves
+        the marker open (task parks ``unknown``) or leaves the confirmed
+        checkpoint in place (the next attempt verifies instead of repeating the
+        action).
+        """
         now = self.clock.now_ms()
+        data = _json(checkpoint) if checkpoint is not _UNSET else None
 
         def body(conn: sqlite3.Connection) -> bool:
             row = conn.execute(
@@ -1171,6 +1202,19 @@ class TaskStore:
                 "DELETE FROM uncertain_effects WHERE task_id = ? AND effect = ?",
                 (task_id, effect),
             )
+            if data is not None:
+                conn.execute(
+                    "UPDATE tasks SET updated_at = ? WHERE id = ?",
+                    (now, task_id),
+                )
+                conn.execute(
+                    "INSERT INTO checkpoints(task_id, data, updated_at, fencing_token)"
+                    " VALUES (?, ?, ?, ?)"
+                    " ON CONFLICT(task_id) DO UPDATE SET data = excluded.data,"
+                    " updated_at = excluded.updated_at,"
+                    " fencing_token = excluded.fencing_token",
+                    (task_id, data, now, fencing_token),
+                )
             if cur.rowcount:
                 self._event(
                     conn,
@@ -1202,12 +1246,25 @@ class TaskStore:
             )
         ]
 
-    def approval_decision(self, task_id: str, action: str) -> str | None:
+    def approval_decision(
+        self, task_id: str, action: str, *, details: dict | None = None
+    ) -> str | None:
+        """Return the decision for ``(task_id, action)``.
+
+        When ``details`` is given, the decision only applies if the canonical
+        approval content matches what was requested: an approval granted for
+        one payload/destination cannot authorise a different one under the same
+        action name.
+        """
         row = self.db.query_one(
-            "SELECT decision FROM approvals WHERE task_id = ? AND action = ?",
+            "SELECT decision, details FROM approvals WHERE task_id = ? AND action = ?",
             (task_id, action),
         )
-        return None if row is None else row["decision"]
+        if row is None:
+            return None
+        if details is not None and row["details"] != _json(details or {}):
+            return None
+        return row["decision"]
 
     def request_approval(
         self,
@@ -1227,6 +1284,7 @@ class TaskStore:
         now = self.clock.now_ms()
         if not action:
             raise ValueError("approval action must be non-empty")
+        encoded = _json(details or {})
 
         def body(conn: sqlite3.Connection) -> bool:
             row = conn.execute(
@@ -1253,16 +1311,32 @@ class TaskStore:
             )
             if cur.rowcount == 0:  # pragma: no cover - defensive
                 return False
-            conn.execute(
-                "INSERT INTO approvals(task_id, action, details, decision, requested_at,"
-                " requested_by) VALUES (?, ?, ?, 'pending', ?, ?)"
-                " ON CONFLICT(task_id, action) DO UPDATE SET"
-                "  details = CASE WHEN approvals.decision = 'pending'"
-                "    THEN excluded.details ELSE approvals.details END,"
-                "  requested_at = CASE WHEN approvals.decision = 'pending'"
-                "    THEN excluded.requested_at ELSE approvals.requested_at END",
-                (task_id, action, _json(details or {}), now, requested_by),
-            )
+            existing = conn.execute(
+                "SELECT decision, details FROM approvals WHERE task_id = ? AND action = ?",
+                (task_id, action),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    "INSERT INTO approvals(task_id, action, details, decision, requested_at,"
+                    " requested_by) VALUES (?, ?, ?, 'pending', ?, ?)",
+                    (task_id, action, encoded, now, requested_by),
+                )
+            elif existing["decision"] == "pending":
+                conn.execute(
+                    "UPDATE approvals SET details = ?, requested_at = ?, requested_by = ?"
+                    " WHERE task_id = ? AND action = ? AND decision = 'pending'",
+                    (encoded, now, requested_by, task_id, action),
+                )
+            else:
+                # A previous decision must never authorise a new request without
+                # fresh human review, even if the details happen to match (the
+                # context only asks when no matching decision applies).
+                conn.execute(
+                    "UPDATE approvals SET details = ?, decision = 'pending', reason = NULL,"
+                    " decided_at = NULL, requested_at = ?, requested_by = ?"
+                    " WHERE task_id = ? AND action = ?",
+                    (encoded, now, requested_by, task_id, action),
+                )
             self._event(
                 conn,
                 now,
@@ -1323,7 +1397,7 @@ class TaskStore:
                 None,
                 None,
                 None,
-                {"action": action, "reason": reason},
+                {"action": action},
             )
             return True
 
@@ -1361,7 +1435,7 @@ class TaskStore:
                 None,
                 None,
                 None,
-                {"action": action, "reason": reason},
+                {"action": action},
             )
             self._clear_task_data(conn, task_id)
             self._block_dependents(conn, now, task_id, f"dependency {task_id!r} cancelled")
@@ -1376,9 +1450,13 @@ class TaskStore:
         reason: str,
         *,
         worker_id: str | None = None,
-        details: dict | None = None,
+        code: str | None = None,
     ) -> bool:
-        """Park a running task as ``unknown`` after an unverifiable external action."""
+        """Park a running task as ``unknown`` after an unverifiable external action.
+
+        ``reason`` is the human-readable error stored on the task row; ``code``
+        is the fixed, non-sensitive reason recorded in the event log.
+        """
         now = self.clock.now_ms()
 
         def body(conn: sqlite3.Connection) -> bool:
@@ -1389,7 +1467,7 @@ class TaskStore:
                 fencing_token,
                 reason,
                 worker_id=worker_id,
-                detail=details,
+                reason=code or "manual",
             )
 
         return self.db.write(body)
@@ -1420,7 +1498,7 @@ class TaskStore:
                 raise InvalidTask(
                     f"task {task_id!r} is in state {row['state']!r}, not 'unknown'"
                 )
-            detail = {"outcome": outcome, "reason": reason}
+            detail = {"outcome": outcome}
             if outcome == "succeeded":
                 conn.execute(
                     "UPDATE tasks SET state = 'succeeded', result = ?, error = NULL,"
@@ -1498,7 +1576,7 @@ class TaskStore:
                     (reason, now, now, tid),
                 )
                 if cur.rowcount == 1:
-                    self._event(conn, now, "cancelled", tid, None, None, None, reason)
+                    self._event(conn, now, "cancelled", tid, None, None, None, None)
                     self._clear_task_data(conn, tid)
                     self._block_dependents(conn, now, tid, f"dependency {tid!r} cancelled")
                     if tid == task_id:
@@ -1510,7 +1588,7 @@ class TaskStore:
                     (now, tid),
                 )
                 if flagged.rowcount == 1:
-                    self._event(conn, now, "cancel_requested", tid, None, None, None, reason)
+                    self._event(conn, now, "cancel_requested", tid, None, None, None, None)
                     if tid == task_id:
                         final_state = "cancel_requested"
             return final_state
@@ -1523,8 +1601,10 @@ class TaskStore:
         Dependents are always reset as well: a task that already consumed a
         result must be re-run when that result is withdrawn. External effects are
         protected by the stable idempotency key, so re-running a succeeded task
-        does not apply its effect twice.
+        does not apply its effect twice. ``reason`` is accepted for API/CLI
+        compatibility but deliberately never written to the event log.
         """
+        _ = reason
         now = self.clock.now_ms()
 
         def body(conn: sqlite3.Connection) -> int:
@@ -1547,7 +1627,7 @@ class TaskStore:
                     # old checkpoints, approvals and uncertain-effect markers
                     # must not leak into the new run.
                     self._clear_task_data(conn, tid)
-                    self._event(conn, now, "requeued", tid, None, None, None, reason)
+                    self._event(conn, now, "requeued", tid, None, None, None, None)
             self._recompute_pending_deps(conn, targets)
             # A requeued task (or dependent) whose dependency is dead can never
             # become runnable; block it (and its cone) rather than leaving it

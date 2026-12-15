@@ -151,17 +151,34 @@ on systems CrashFlow does not control.
 * **Checkpoints are hints, not proof.** A checkpoint records what the handler
   saved; after a crash the handler must still verify external state before
   trusting it or repeating a non-idempotent action.
+* **Atomic confirmation requires passing the state.** Calling
+  `end_uncertain_effect(effect, confirmed_state)` closes the marker and saves
+  the checkpoint in one transaction. Calling `end_uncertain_effect(effect)`
+  without a state and then `save_state()` separately still has a crash window
+  between the two writes; pass the confirmed state to `end_uncertain_effect`.
+  A crash *during* the external action, before the marker is closed, always
+  leaves the marker open and parks the task `unknown`.
 * **`PermanentError` clears markers.** Raising it while an external action may
   still have happened discards the reconciliation marker and fails the task.
   Handlers must only raise it when the outcome is definitively known to be
   without uncertain side effects.
+* **Approval binding is exact but local.** A decision applies only to the same
+  `(task_id, action)` and the canonical JSON of `details`; changed details
+  reset the request to `pending`. CrashFlow does not inspect the external
+  service, so this binding is only as good as the handler supplying stable,
+  complete details (exact operation, destination and content identifier or
+  digest). An operator approving after a crash must still verify external state
+  and review those details.
 * **Approval decisions are only as good as the operator.** CrashFlow enforces
-  that `awaiting_approval` tasks do not run until approved and that denials
-  cancel them, but it cannot verify that the approver checked the external
-  state first.
+  that `awaiting_approval` tasks do not run until approved, that a decision for
+  different content cannot authorise a request, and that denials cancel them,
+  but it cannot verify that the approver checked the external state first.
 * **No encryption at rest.** Payloads, checkpoints, approval details and
   uncertain-effect details are stored as plain JSON in the SQLite file and are
   visible via `status --task`. Do not store secrets or personal data in them.
+  The event log is structural-only (no error text, details, results or operator
+  reasons), but local `tasks.error`, `approvals.reason`, checkpoints and effect
+  details remain plaintext local state.
 * **Resolved `retry` keeps the checkpoint and approvals** and does not reset
   the attempt counter; it makes the task immediately claimable again. If the
   external state changed, the handler's own verification is the only guard
@@ -184,6 +201,9 @@ on systems CrashFlow does not control.
   and POSIX, but not killing browser grandchildren.
 * Cleaning an orphaned isolated child when the worker process itself is
   SIGKILLed and the child never calls the context again.
+* Machine power loss or OS crash exactly at a transaction boundary; crash tests
+  kill worker/handler processes with `os._exit` and `proc.kill()`, not the
+  operating system (`durability="normal"` does not promise OS-crash durability).
 
 ---
 
@@ -196,4 +216,6 @@ on systems CrashFlow does not control.
 > duplicates are possible in the window between committing an effect and
 > recording its result. For non-idempotent actions CrashFlow parks the task in
 > `unknown` instead of retrying blindly, and leaves reconciliation to an
-> operator.
+> operator. Closing a marker with `end_uncertain_effect(effect, confirmed_state)`
+> records the confirmation atomically with the close, and approval decisions
+> bind to the exact action and canonical request details.

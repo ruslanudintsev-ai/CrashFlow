@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
-from crashflow.errors import InvalidTask, TaskNotFound
+from crashflow.context import ExecutionContext, LeaseState
+from crashflow.errors import HandlerError, InvalidTask, TaskNotFound, UncertainOutcome
 from crashflow.handlers import HandlerRegistry, default_registry
 from tests.agent_handlers import browser_publish, site_count
 from tests.helpers import drain, spec
@@ -42,13 +45,18 @@ def test_fail_with_unresolved_effect_parks_unknown_instead_of_retrying(store, cl
     assert row.attempt == 0  # no retry was consumed
     assert row.next_run_at == 0
     assert row.error is not None and "publish" in row.error
+    assert "browser process died" in row.error
     # The unresolved marker is kept for the operator / reconciliation step.
     assert [e["effect"] for e in store.uncertain_effects("t")] == ["publish"]
 
     unknown_events = [e for e in store.events(task_id="t") if e["event"] == "outcome_unknown"]
     assert len(unknown_events) == 1
-    assert unknown_events[0]["detail"]["effects"] == ["publish"]
-    assert unknown_events[0]["detail"]["error"] == "browser process died"
+    # Events carry structural metadata only: no raw error text.
+    assert unknown_events[0]["detail"] == {
+        "reason": "handler_failed",
+        "effects": ["publish"],
+    }
+    assert "browser process died" not in json.dumps(store.events())
 
     assert store.claim("w2") == []
     clock.advance(10_000_000)
@@ -142,7 +150,8 @@ def test_resolve_unknown_succeeded_unblocks_dependents(store, clock):
     assert store.uncertain_effects("a") == []
     assert store.load_checkpoint("a") == {}
     resolved = [e for e in store.events(task_id="a") if e["event"] == "resolved"]
-    assert resolved[0]["detail"] == {"outcome": "succeeded", "reason": "verified on page"}
+    assert resolved[0]["detail"] == {"outcome": "succeeded"}
+    assert "verified on page" not in json.dumps(store.events())
     assert store.get_task("b").pending_deps == 0
     assert store.is_idle(types=["noop"]) is False
     drain(store, default_registry(), clock=clock)
@@ -224,6 +233,7 @@ def test_worker_parks_unknown_on_failure_with_marker_and_never_retries(store, cl
     assert row.attempt == 0
     assert [e["effect"] for e in store.uncertain_effects("post")] == ["publish"]
     assert site_count(site_db, "fake hello") == 0
+    assert "browser connection dropped" not in json.dumps(store.events())
 
     # A second worker does not retry the task, no matter how much time passes.
     stats2 = drain(store, _registry(), clock=clock)
@@ -279,7 +289,8 @@ def test_worker_uncertain_outcome_exception_parks_unknown(store, clock, tmp_path
     assert row.state == "unknown"
     assert row.error is not None and "page state" in row.error
     event = [e for e in store.events(task_id="post") if e["event"] == "outcome_unknown"][0]
-    assert event["detail"]["text"] == "fake post"
+    assert event["detail"] == {"reason": "uncertain_outcome"}
+    assert "fake post" not in json.dumps(store.events())
     assert site_count(site_db, "fake post") == 0
     stats2 = drain(store, _registry(), clock=clock)
     assert stats2.claimed == 0
@@ -312,4 +323,167 @@ def test_worker_failure_after_marker_closed_uses_normal_retry(store, clock, tmp_
     assert row.attempt == 1
     assert site_count(site_db, "fake post") == 1
     assert store.uncertain_effects("post") == []
+    assert store.verify() == []
+
+
+# ------------------------------------------- atomic end + confirmed checkpoint
+
+
+def test_end_uncertain_effect_atomically_saves_confirmed_checkpoint(store):
+    store.add_task(spec("t"))
+    claim = store.claim("w1")[0]
+    token = claim.fencing_token
+    assert store.begin_uncertain_effect("t", token, "publish", details={"text": "fake post"})
+    assert store.save_checkpoint("t", token, {"stage": "started"})
+
+    assert store.end_uncertain_effect(
+        "t", token, "publish", checkpoint={"publish_confirmed": True, "text": "fake post"}
+    )
+    assert store.uncertain_effects("t") == []
+    assert store.load_checkpoint("t") == {
+        "publish_confirmed": True,
+        "text": "fake post",
+    }
+    assert store.verify() == []
+
+
+def test_end_uncertain_effect_is_fenced_and_never_touches_checkpoint(store):
+    store.add_task(spec("t"))
+    claim = store.claim("w1")[0]
+    token = claim.fencing_token
+    assert store.end_uncertain_effect(
+        "t", token + 99, "publish", checkpoint={"stale": True}
+    ) is False
+    assert store.load_checkpoint("t") == {}
+    assert store.uncertain_effects("t") == []
+
+    assert store.begin_uncertain_effect("t", token, "publish")
+    assert store.save_checkpoint("t", token, {"confirmed": True})
+    assert store.end_uncertain_effect(
+        "t", token + 99, "publish", checkpoint={"stale": True}
+    ) is False
+    assert store.load_checkpoint("t") == {"confirmed": True}
+    assert [e["effect"] for e in store.uncertain_effects("t")] == ["publish"]
+
+    assert store.end_uncertain_effect("t", token, "publish", checkpoint={"confirmed": True})
+    assert store.load_checkpoint("t") == {"confirmed": True}
+    assert store.uncertain_effects("t") == []
+
+
+def test_context_end_uncertain_effect_invalid_state_keeps_marker_open(store):
+    store.add_task(spec("t"))
+    claim = store.claim("w1")[0]
+    ctx = ExecutionContext(
+        task_id="t",
+        task_type="noop",
+        payload={},
+        attempt=claim.attempt,
+        runs=claim.runs,
+        fencing_token=claim.fencing_token,
+        idempotency_key="task:t",
+        worker_id="w1",
+        lease_ms=10_000,
+        lease=LeaseState("t", claim.fencing_token),
+        clock=store.clock,
+        store=store,
+    )
+    ctx.begin_uncertain_effect("publish", {"text": "fake post"})
+    cyclic: dict = {}
+    cyclic["self"] = cyclic
+    with pytest.raises(HandlerError):
+        ctx.end_uncertain_effect("publish", cyclic)
+    assert [e["effect"] for e in store.uncertain_effects("t")] == ["publish"]
+    assert store.load_checkpoint("t") == {}
+
+    ctx.end_uncertain_effect("publish", {"publish_confirmed": True})
+    assert store.uncertain_effects("t") == []
+    assert store.load_checkpoint("t") == {"publish_confirmed": True}
+
+
+# --------------------------------------------------- event log privacy canaries
+
+
+def test_event_log_contains_structural_metadata_only(store, clock):
+    canaries = [
+        "CANARY-HANDLER-ERROR",
+        "CANARY-UNCERTAIN-REASON",
+        "CANARY-UNCERTAIN-DETAILS",
+        "CANARY-APPROVAL-DETAILS",
+        "CANARY-APPROVE-REASON",
+        "CANARY-DENY-DETAILS",
+        "CANARY-DENY-REASON",
+        "CANARY-RESOLVE-REASON",
+        "CANARY-CANCEL-REASON",
+        "CANARY-REQUEUE-REASON",
+        "CANARY-CHECKPOINT",
+        "CANARY-EFFECT-DETAILS",
+    ]
+
+    def approval_then_fail(ctx):
+        ctx.require_approval("publish", {"secret": "CANARY-APPROVAL-DETAILS"})
+        ctx.save_state({"secret": "CANARY-CHECKPOINT"})
+        ctx.begin_uncertain_effect("publish", {"secret": "CANARY-EFFECT-DETAILS"})
+        raise HandlerError("CANARY-HANDLER-ERROR")
+
+    def uncertain(_ctx):
+        raise UncertainOutcome("CANARY-UNCERTAIN-REASON", {"secret": "CANARY-UNCERTAIN-DETAILS"})
+
+    def wait_for_denial(ctx):
+        ctx.require_approval("delete", {"secret": "CANARY-DENY-DETAILS"})
+        return {"unreachable": True}
+
+    registry = HandlerRegistry()
+    registry.register("approval_then_fail", approval_then_fail)
+    registry.register("uncertain", uncertain)
+    registry.register("wait_for_denial", wait_for_denial)
+    store.add_tasks(
+        [
+            spec("t1", "approval_then_fail"),
+            spec("t2", "uncertain"),
+            spec("t3", "wait_for_denial"),
+        ]
+    )
+
+    # Handler error text, checkpoint and effect details stay on local rows and
+    # never reach the event log.
+    drain(store, registry, clock=clock)
+    assert store.get_task("t1").state == "awaiting_approval"
+    assert store.get_task("t2").state == "unknown"
+    assert store.get_task("t3").state == "awaiting_approval"
+    assert "CANARY-UNCERTAIN-REASON" in store.get_task("t2").error
+    assert "CANARY-APPROVAL-DETAILS" in json.dumps(store.approvals("t1"))
+    assert "CANARY-DENY-DETAILS" in json.dumps(store.approvals("t3"))
+
+    assert store.approve("t1", "publish", reason="CANARY-APPROVE-REASON") is True
+    assert "CANARY-APPROVE-REASON" in json.dumps(store.approvals("t1"))
+    drain(store, registry, clock=clock)
+    row1 = store.get_task("t1")
+    assert row1.state == "unknown"
+    assert "CANARY-HANDLER-ERROR" in row1.error
+    assert store.load_checkpoint("t1") == {"secret": "CANARY-CHECKPOINT"}
+    assert store.uncertain_effects("t1")[0]["details"] == {"secret": "CANARY-EFFECT-DETAILS"}
+
+    assert store.resolve_unknown("t1", outcome="failed", reason="CANARY-RESOLVE-REASON") == "failed"
+    assert store.get_task("t1").error == "CANARY-RESOLVE-REASON"
+    assert store.requeue("t1", reason="CANARY-REQUEUE-REASON") == 1
+
+    assert store.cancel("t2", reason="CANARY-CANCEL-REASON") == "cancelled"
+    assert store.get_task("t2").error == "CANARY-CANCEL-REASON"
+
+    assert store.deny("t3", "delete", reason="CANARY-DENY-REASON") is True
+    assert "CANARY-DENY-REASON" in store.get_task("t3").error
+
+    blob = json.dumps(store.events())
+    for canary in canaries:
+        assert canary not in blob, canary
+    kinds = {e["event"] for e in store.events()}
+    assert {
+        "approval_requested",
+        "approval_granted",
+        "approval_denied",
+        "outcome_unknown",
+        "resolved",
+        "cancelled",
+        "requeued",
+    } <= kinds
     assert store.verify() == []

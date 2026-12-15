@@ -4,11 +4,14 @@ All notable changes to CrashFlow are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/); pre-1.0 releases may still change
 the CLI and storage schema between minor versions.
 
-## [Unreleased]
+## [0.2.0-alpha] - 2026-12-15
 
-Agent integration foundation: CrashFlow remains a generic engine with no
-dependency on WebHands, browsers or LLMs, but now exposes the primitives an
-independent AI agent needs to perform non-idempotent actions safely.
+Second public alpha: the first release containing the agent-integration
+primitives (for WebHands and similar external agents) together with the
+independent audit hardening. CrashFlow remains a generic engine with no
+dependency on WebHands, browsers or LLMs. Published to PyPI as
+[`0.2.0a0`](https://pypi.org/project/crashflow/0.2.0a0/) (PEP 440 normalises
+`0.2.0-alpha`); install with `python -m pip install crashflow==0.2.0a0`.
 
 ### Added
 
@@ -34,12 +37,37 @@ independent AI agent needs to perform non-idempotent actions safely.
   checks `awaiting_approval_without_request` and `stale_lease`; CLI
   `status --task` reports checkpoint presence, approvals and uncertain effects;
   public exports in `crashflow/__init__.py`.
-- Privacy: event log stores effect/action names only and never checkpoint,
-  approval or effect details; terminal transitions clear all handler data.
 - [`docs/INTEGRATION.md`](docs/INTEGRATION.md): stable integration interface,
   responsibility split, examples, guarantees, limitations and privacy rules.
-- 49 new tests (350 total) including a simulated non-idempotent browser agent
-  with real process kills, orphan/force-kill checks and CLI round trips.
+
+### Fixed (integration audit)
+
+- **Atomic marker close + confirmed checkpoint.** `end_uncertain_effect(effect,
+  confirmed_state)` deletes the marker and upserts the confirmed checkpoint in
+  one fenced transaction (also through the isolated-handler protocol). This
+  closes the crash window between `end_uncertain_effect()` and a separate
+  `save_state()`; a real child-process test kills the handler immediately
+  after the atomic write and asserts the retry verifies the page and publishes
+  exactly once.
+- **Approval recovery can no longer overwrite a confirmed checkpoint.** The
+  reference `approval_publish` handler verifies `publish_confirmed` and the
+  external page before saving draft state; a hard crash right after publishing
+  resumes as verified instead of reverting to draft and republishing.
+- **Approval content binding.** Decisions apply only to the exact `(task_id,
+  action)` and canonical JSON of `details`; changed content resets the request
+  to `pending` for fresh human review, and the isolated proxy forwards details
+  identically. Tested at store, in-process worker and isolated-child levels.
+- **Event log privacy.** `outcome_unknown`, fail/retry/failed, resolved,
+  cancelled, requeued and approval events now carry structural metadata only
+  (fixed reason codes, action/effect names, counters). Handler error strings,
+  `UncertainOutcome.details`, checkpoint/approval/effect details and operator
+  reasons are never written to `events()`; canary tests cover every sink.
+
+### Quality
+
+- 58 new tests since `0.1.0-alpha` (360 total), including a simulated
+  non-idempotent browser agent with real process kills, atomic-end crash
+  recovery, approval content binding and event-log canary tests.
 
 ## [0.1.0-alpha] - 2026-12-15
 
@@ -85,4 +113,5 @@ First public alpha release. Published to PyPI as
 - Independent adversarial audit D1–D27 recorded in
   [`docs/DEFECTS.md`](docs/DEFECTS.md), each defect pinned by a regression test.
 
+[0.2.0-alpha]: https://github.com/ruslanudintsev-ai/CrashFlow/releases/tag/v0.2.0-alpha
 [0.1.0-alpha]: https://github.com/ruslanudintsev-ai/CrashFlow/releases/tag/v0.1.0-alpha

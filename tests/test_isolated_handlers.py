@@ -325,3 +325,161 @@ def test_isolated_checkpoint_resumes_after_child_crash(live_store, clock, tmp_pa
     assert lines == ["open", "fill", "verify", "publish"]
     assert live_store.load_checkpoint("walk") == {}
     assert live_store.verify() == []
+
+
+def test_isolated_child_crash_after_end_retries_without_duplicate(live_store, tmp_path):
+    """Real process death right after the atomic end+checkpoint write.
+
+    The marker is closed and the confirmed checkpoint is already durable, so
+    the retry verifies the page instead of publishing a second post.
+    """
+    from tests.agent_handlers import site_count
+
+    registry = HandlerRegistry()
+    registry.register_isolated("browser", BROWSER)
+    site_db = str(tmp_path / "site.db")
+    text = "fake post: crash after atomic end"
+    pid_file = tmp_path / "child.pid"
+    live_store.add_task(
+        spec(
+            "post",
+            "browser",
+            max_attempts=3,
+            payload={
+                "site_db": site_db,
+                "text": text,
+                "mode": "crash_after_end",
+                "pid_file": str(pid_file),
+            },
+        )
+    )
+    worker = Worker(
+        live_store,
+        registry,
+        WorkerConfig(worker_id="w1", threads=1, install_signal_handlers=False),
+    )
+    assert worker.run_once() == 1
+    pid = _read_pid(pid_file)
+    wait_for(lambda: not pid_alive(pid), what="crashed child to exit")
+    row = live_store.get_task("post")
+    assert row.state == "pending"
+    assert row.attempt == 1
+    assert live_store.uncertain_effects("post") == []
+    assert live_store.load_checkpoint("post") == {
+        "publish_confirmed": True,
+        "text": text,
+    }
+    assert site_count(site_db, text) == 1
+
+    stats = drain(live_store, registry)
+    assert stats.completed == 1
+    row = live_store.get_task("post")
+    assert row.state == "succeeded"
+    assert row.result["published"] is True
+    assert row.result.get("verified") is True
+    assert site_count(site_db, text) == 1
+    assert live_store.load_checkpoint("post") == {}
+    assert live_store.verify() == []
+
+
+def test_isolated_approval_is_bound_to_exact_content(live_store, tmp_path):
+    from tests.agent_handlers import site_count
+
+    registry = HandlerRegistry()
+    registry.register_isolated("approval", "tests.agent_handlers:approval_publish")
+    site_db = str(tmp_path / "site.db")
+    text = "fake isolated approved post"
+    live_store.add_task(
+        spec("post", "approval", payload={"site_db": site_db, "text": text})
+    )
+    worker = Worker(
+        live_store,
+        registry,
+        WorkerConfig(worker_id="w1", threads=1, install_signal_handlers=False),
+    )
+    assert worker.run_once() == 1
+    assert live_store.get_task("post").state == "awaiting_approval"
+    assert live_store.approvals("post")[0]["details"] == {"text": text}
+    assert live_store.approve("post", "publish") is True
+
+    # An approval row recorded for different content must not authorise this run.
+    live_store.db.write(
+        lambda conn: conn.execute(
+            "UPDATE approvals SET details = ? WHERE task_id = 'post' AND action = 'publish'",
+            ('{"text":"fake different content"}',),
+        )
+    )
+    assert worker.run_once() == 1
+    row = live_store.get_task("post")
+    assert row.state == "awaiting_approval"
+    assert worker.stats.paused == 2
+    approval = live_store.approvals("post")[0]
+    assert approval["decision"] == "pending"
+    assert approval["details"] == {"text": text}
+    assert site_count(site_db, text) == 0
+
+    assert live_store.approve("post", "publish") is True
+    assert worker.run_once() == 1
+    row = live_store.get_task("post")
+    assert row.state == "succeeded"
+    assert site_count(site_db, text) == 1
+    assert live_store.verify() == []
+
+
+def test_isolated_approval_crash_after_publish_resumes_verified(live_store, tmp_path):
+    from tests.agent_handlers import site_count
+
+    registry = HandlerRegistry()
+    registry.register_isolated("approval", "tests.agent_handlers:approval_publish")
+    site_db = str(tmp_path / "site.db")
+    text = "fake approved crash post"
+    pid_file = tmp_path / "child.pid"
+    live_store.add_task(
+        spec(
+            "post",
+            "approval",
+            max_attempts=3,
+            payload={
+                "site_db": site_db,
+                "text": text,
+                "mode": "crash_after_publish",
+                "pid_file": str(pid_file),
+            },
+        )
+    )
+    worker = Worker(
+        live_store,
+        registry,
+        WorkerConfig(worker_id="w1", threads=1, install_signal_handlers=False),
+    )
+    assert worker.run_once() == 1
+    assert live_store.get_task("post").state == "awaiting_approval"
+    assert site_count(site_db, text) == 0
+    assert live_store.approve("post", "publish") is True
+
+    assert worker.run_once() == 1
+    pid = _read_pid(pid_file)
+    wait_for(lambda: not pid_alive(pid), what="crashed child to exit")
+    row = live_store.get_task("post")
+    assert row.state == "pending"
+    assert live_store.uncertain_effects("post") == []
+    # The confirmed checkpoint survived the hard crash and was not replaced
+    # by the draft state on recovery.
+    assert live_store.load_checkpoint("post") == {
+        "draft": text,
+        "stage": "published",
+        "publish_confirmed": True,
+    }
+    assert site_count(site_db, text) == 1
+
+    stats = drain(live_store, registry)
+    assert stats.completed == 1
+    row = live_store.get_task("post")
+    assert row.state == "succeeded"
+    assert row.result == {"published": True, "verified": True, "draft": text}
+    assert site_count(site_db, text) == 1
+    assert live_store.load_checkpoint("post") == {}
+    assert live_store.approvals("post") == []
+    kinds = [e["event"] for e in live_store.events(task_id="post")]
+    assert "outcome_unknown" not in kinds
+    assert live_store.verify() == []

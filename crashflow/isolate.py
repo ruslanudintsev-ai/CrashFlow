@@ -266,8 +266,16 @@ class _RemoteContext:
     def begin_uncertain_effect(self, effect: str, details: dict | None = None) -> None:
         self._rpc({"op": "begin_effect", "effect": effect, "details": details or {}})
 
-    def end_uncertain_effect(self, effect: str) -> None:
-        self._rpc({"op": "end_effect", "effect": effect})
+    def end_uncertain_effect(self, effect: str, state: Any = None) -> None:
+        frame: dict[str, Any] = {"op": "end_effect", "effect": effect}
+        if state is not None:
+            self.state = state
+            try:
+                json.dumps(self.state, separators=(",", ":"), default=str)
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise HandlerError(f"checkpoint is not JSON-serialisable: {exc}") from exc
+            frame["state"] = self.state
+        self._rpc(frame)
 
     def require_approval(self, action: str, details: dict | None = None) -> None:
         self._rpc({"op": "require_approval", "action": action, "details": details or {}})

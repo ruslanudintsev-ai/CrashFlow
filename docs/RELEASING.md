@@ -40,7 +40,7 @@ settings (**Settings → Environments**) so each publish waits for approval.
    /tmp/cf-venv/bin/pip install dist/*.whl
    ```
 
-4. Commit, tag `v<version>` (for example `v0.1.0-alpha`) and push both the
+4. Commit, tag `v<version>` (for example `v0.2.0-alpha`) and push both the
    branch and the tag.
 5. Create a GitHub release for the tag. Publishing the release triggers
    `publish.yml`:
@@ -64,4 +64,4 @@ crashflow --version
 ```
 
 The CLI prints `crashflow <version>`, while the distribution metadata follows
-PEP 440 and normalises pre-releases: `0.1.0-alpha` is published as `0.1.0a0`.
+PEP 440 and normalises pre-releases: `0.2.0-alpha` is published as `0.2.0a0`.

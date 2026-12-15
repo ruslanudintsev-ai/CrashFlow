@@ -53,6 +53,9 @@ stop_requests(worker_id, ts)
 meta(key, value)                      -- schema_version
 ```
 
+Schema v2 adds the additive agent-integration tables `checkpoints`, `approvals`
+and `uncertain_effects` described in §10.
+
 States: `pending → running → succeeded | failed | cancelled`, plus `blocked`
 for tasks whose upstream failed terminally. `pending` covers both "waiting for
 dependencies" and "waiting for a retry backoff"; the distinction is
@@ -240,6 +243,8 @@ including killing the calling process there.
 | Handler raises | executor thread | `fail()`: retry with exponential backoff, or terminal failure + block dependents |
 | Handler never returns | heartbeat timeout | `fail()` then `mark_lost()`; the late result is fenced |
 | Dependency failed terminally | recursive CTE | whole downstream cone → `blocked` |
+| Failure while an uncertain-effect marker is open | open `uncertain_effects` row | task parked `unknown`, no retry unless an operator resolves it |
+| Handler pauses for approval | `require_approval` | task → `awaiting_approval`, lease released, no worker slot held |
 | New task, `add_dependency` or `requeue` meets a dead dependency | state check in the same transaction | task and its cone → `blocked`; never a pending wedge |
 | Cancellation | `cancel_requested` + heartbeat | pending tasks transition immediately; running tasks stop at the next `ctx.check()` |
 | Database locked | `SQLITE_BUSY` | busy timeout, then the **whole transaction body** is retried with jittered backoff |
@@ -284,12 +289,31 @@ the event log.
   released, so dependents wait. `resolve_unknown()` is the only exit: it
   transitions to `succeeded` (unblock dependents), `failed` (block) or
   `pending` (delete markers, keep checkpoint).
-* **`approvals`** — one row per `(task_id, action)` with `details`,
-  `decision`, `reason`. `request_approval` moves the task to
+  `end_uncertain_effect(effect, checkpoint=...)` deletes the marker and upserts
+  the confirmed checkpoint in the **same** fenced transaction (and emits one
+  `uncertain_effect_end` event). A crash therefore either leaves the marker
+  open (parked `unknown`) or leaves the confirmed checkpoint durable; there is
+  no window where the marker is closed but the confirmation is not recorded.
+  Calling `end_uncertain_effect` without a checkpoint still has that window
+  and is only appropriate when the action was definitively rejected.
+* **`approvals`** — one row per `(task_id, action)` with canonical JSON
+  `details`, `decision`, `reason`. `request_approval` moves the task to
   `awaiting_approval`, clears owner/lease/fencing so the worker slot is freed,
   and records `approval_requested`. `approve()` returns it to `pending` keeping
   the checkpoint; `deny()` cancels it, clears task data and blocks dependents.
-  `verify()` reports an awaiting task with no pending approval row.
+  `verify()` reports an awaiting task with no pending approval row. Decisions
+  are bound to the action **and** the canonical JSON of `details`:
+  `approval_decision(task_id, action, details=...)` returns no decision when
+  the requested content differs, and `request_approval` resets any previous
+  non-pending decision to `pending` so changed content always needs fresh
+  human review.
+* **Event log privacy.** Every event `detail` is structural metadata only:
+  task/worker ids, action/effect names, fixed reason codes (`handler_failed`,
+  `lease_expired`, `released`, `uncertain_outcome`, `max_reclaims`, …), counts
+  and delays. Handler error strings, `UncertainOutcome.details`, checkpoint,
+  approval and effect details, results and operator reasons stay on local rows
+  (`tasks.error`, `approvals`, `uncertain_effects`, `checkpoints`) and are
+  never copied into `events`. Canary tests pin this boundary.
 
 `is_idle()` ignores `awaiting_approval` and `unknown` tasks (they are not
 work any worker can claim), and `status` counts them separately.
@@ -305,8 +329,11 @@ over stdin/stdout: the child sends `hello`, `check`, `save_state`,
 `begin/end_effect`, `require_approval` and `call_external`; the parent replies
 with a result or a transferable error. All database mutation stays in the
 parent and reuses the same fenced store methods as in-process contexts. The
-child's real stdout is moved to stderr before handler code runs, so prints
-cannot corrupt protocol frames.
+`end_effect` request carries the confirmed checkpoint so the marker is closed
+atomically with the checkpoint, and `require_approval` forwards the exact
+`details` JSON so approval content binding is enforced identically across the
+process boundary. The child's real stdout is moved to stderr before handler
+code runs, so prints cannot corrupt protocol frames.
 
 The worker's executor loop polls the lease and a reader-thread queue every
 ~50 ms while waiting for the child. On timeout, cancellation, lease loss or an

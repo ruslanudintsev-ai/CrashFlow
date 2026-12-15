@@ -8,7 +8,12 @@ import pytest
 
 from crashflow.errors import TaskNotFound
 from crashflow.handlers import HandlerRegistry, default_registry
-from tests.agent_handlers import approval_publish, checkpoint_then_raise, site_count
+from tests.agent_handlers import (
+    approval_publish,
+    checkpoint_then_raise,
+    site_count,
+    site_publish,
+)
 from tests.helpers import drain, spec
 
 # ---------------------------------------------------------------- checkpoints
@@ -285,6 +290,110 @@ def test_requeue_clears_handler_data(store):
     assert row.state == "pending"
     assert row.attempt == 0
     assert row.reclaims == 0
+
+
+def test_approval_publish_verifies_confirmed_checkpoint_before_saving_draft(store, clock, tmp_path):
+    site_db = str(tmp_path / "site.db")
+    text = "fake confirmed post"
+    site_publish(site_db, text)
+    store.add_task(spec("post", "approval", payload={"site_db": site_db, "text": text}))
+    claim = store.claim("w1")[0]
+    confirmed = {"draft": text, "stage": "published", "publish_confirmed": True}
+    assert store.save_checkpoint("post", claim.fencing_token, confirmed)
+    assert store.release("w1", [("post", claim.fencing_token)]) == 1
+
+    registry = default_registry()
+    registry.register("approval", approval_publish)
+    stats = drain(store, registry, clock=clock)
+    assert stats.completed == 1
+    assert stats.paused == 0
+    row = store.get_task("post")
+    assert row.state == "succeeded"
+    assert row.result == {"published": True, "verified": True, "draft": text}
+    assert site_count(site_db, text) == 1
+    assert store.approvals("post") == []
+    kinds = [e["event"] for e in store.events(task_id="post")]
+    assert "approval_requested" not in kinds
+    assert store.verify() == []
+
+
+def test_approval_is_bound_to_action_and_exact_content(store):
+    store.add_task(spec("a"))
+    claim = store.claim("w1")[0]
+    details = {"site": "fake-site", "text": "fake content A"}
+    assert store.request_approval("a", claim.fencing_token, "publish", details=details)
+    assert store.approve("a", "publish") is True
+    assert store.approval_decision("a", "publish", details=details) == "approved"
+    # Canonical form: key order is irrelevant.
+    assert (
+        store.approval_decision(
+            "a", "publish", details={"text": "fake content A", "site": "fake-site"}
+        )
+        == "approved"
+    )
+    assert (
+        store.approval_decision(
+            "a", "publish", details={"site": "fake-site", "text": "fake content B"}
+        )
+        is None
+    )
+    assert (
+        store.approval_decision(
+            "a", "publish", details={"site": "other-site", "text": "fake content A"}
+        )
+        is None
+    )
+    assert store.approval_decision("a", "delete", details=details) is None
+
+    # Same action with changed content requires a fresh human decision.
+    second = store.claim("w2")[0]
+    changed = {"site": "fake-site", "text": "fake content B"}
+    assert store.request_approval("a", second.fencing_token, "publish", details=changed)
+    assert store.get_task("a").state == "awaiting_approval"
+    assert store.approvals("a")[0]["decision"] == "pending"
+    assert store.approvals("a")[0]["details"] == changed
+    assert store.approval_decision("a", "publish", details=changed) == "pending"
+    assert store.approval_decision("a", "publish", details=details) is None
+    assert store.approve("a", "publish") is True
+    assert store.approval_decision("a", "publish", details=changed) == "approved"
+    assert store.approval_decision("a", "publish", details=details) is None
+    assert store.verify() == []
+
+
+def test_changed_content_requires_fresh_approval_in_worker(store, clock):
+    def variant_action(ctx):
+        variants = list(ctx.payload["variants"])
+        variant = variants[min(ctx.runs - 1, len(variants) - 1)]
+        ctx.require_approval("publish", {"text": variant})
+        return {"published": variant}
+
+    registry = HandlerRegistry()
+    registry.register("variant", variant_action)
+    store.add_task(spec("post", "variant", payload={"variants": ["fake A", "fake B"]}))
+
+    first = drain(store, registry, clock=clock)
+    assert first.paused == 1
+    assert store.get_task("post").state == "awaiting_approval"
+    assert store.approvals("post")[0]["decision"] == "pending"
+    assert store.approvals("post")[0]["details"] == {"text": "fake A"}
+    assert store.approve("post", "publish") is True
+
+    second = drain(store, registry, clock=clock)
+    assert second.paused == 1
+    assert store.get_task("post").state == "awaiting_approval"
+    approval = store.approvals("post")[0]
+    assert approval["decision"] == "pending"
+    assert approval["details"] == {"text": "fake B"}
+    assert store.approve("post", "publish") is True
+
+    third = drain(store, registry, clock=clock)
+    assert third.completed == 1
+    row = store.get_task("post")
+    assert row.state == "succeeded"
+    assert row.result == {"published": "fake B"}
+    grants = [e for e in store.events(task_id="post") if e["event"] == "approval_granted"]
+    assert len(grants) == 2
+    assert store.verify() == []
 
 
 def test_default_registry_has_no_accidental_agent_handlers():

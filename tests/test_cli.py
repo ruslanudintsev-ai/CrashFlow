@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from crashflow import __version__
 from crashflow.cli import main
 from crashflow.db import Database
 from crashflow.external import ExternalService
@@ -48,7 +49,7 @@ def test_version_is_printed():
         timeout=60,
     )
     assert proc.returncode == 0
-    assert "crashflow 0.1.0-alpha" in proc.stdout
+    assert f"crashflow {__version__}" in proc.stdout
 
 
 def test_init_creates_the_database(tmp_path):

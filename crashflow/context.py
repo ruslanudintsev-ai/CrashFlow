@@ -232,18 +232,32 @@ class ExecutionContext:
                 f"lease for task {self.task_id!r} was lost while marking effect {effect!r}"
             )
 
-    def end_uncertain_effect(self, effect: str) -> None:
+    def end_uncertain_effect(self, effect: str, state: Any = None) -> None:
         """Close the marker opened by :meth:`begin_uncertain_effect`.
 
         Call it only after the external outcome is confirmed (applied, or
-        definitively rejected before applying).
+        definitively rejected before applying). Pass the confirmed intermediate
+        state (replacing :attr:`state`) so that closing the marker and saving
+        the checkpoint are one atomic fenced write: a crash can then never land
+        between "the action succeeded" and "the checkpoint records it".
         """
         self.check()
         if self._store is None:
             raise HandlerError("uncertain effects require a handler context bound to a store")
-        if not self._store.end_uncertain_effect(
-            self.task_id, self.fencing_token, effect, worker_id=self.worker_id
-        ):
+        has_state = state is not None
+        if has_state:
+            self.state = state
+        try:
+            ended = self._store.end_uncertain_effect(
+                self.task_id,
+                self.fencing_token,
+                effect,
+                **({"checkpoint": self.state} if has_state else {}),
+                worker_id=self.worker_id,
+            )
+        except (TypeError, ValueError) as exc:
+            raise HandlerError(f"checkpoint is not JSON-serialisable: {exc}") from exc
+        if not ended:
             self.lease.mark_lost()
             raise LeaseLost(
                 f"lease for task {self.task_id!r} was lost while closing effect {effect!r}"
@@ -263,7 +277,7 @@ class ExecutionContext:
         self.check()
         if self._store is None:
             raise HandlerError("approvals require a handler context bound to a store")
-        decision = self._store.approval_decision(self.task_id, action)
+        decision = self._store.approval_decision(self.task_id, action, details=details)
         if decision == "approved":
             return
         if decision == "denied":
