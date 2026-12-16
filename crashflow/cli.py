@@ -11,6 +11,7 @@ import sqlite3
 import sys
 import uuid
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 
 from crashflow import __version__
@@ -221,7 +222,36 @@ def cmd_stop(args: argparse.Namespace) -> int:
         db.close()
 
 
+def _review_unknown(detail: dict) -> dict:
+    """Build a read-only operator view; it cannot attest to the remote outcome."""
+    state = detail["state"]
+    attempts = [
+        {
+            "effect": item["effect"],
+            "started_at_utc": datetime.fromtimestamp(item["started_at"] / 1000, UTC).isoformat(),
+            # Only portable, deliberately recorded identifiers; not a raw request.
+            "target": item["details"].get("target") if isinstance(item["details"], dict) else None,
+            "content_key": item["details"].get("content_key")
+            if isinstance(item["details"], dict) else None,
+        }
+        for item in detail["uncertain_effects"]
+    ] if state == "unknown" else []
+    return {
+        "id": detail["id"],
+        "state": state,
+        "has_checkpoint": detail["has_checkpoint"],
+        "attempted_effects": attempts,
+        "guidance": {
+            "one_verified_match": "Resolve as succeeded after checking the target service.",
+            "confirmed_absent": "Retry only after verifying absence and ruling out a late write.",
+            "multiple_or_inconclusive": "Leave unknown and notify an operator. Do not retry.",
+        } if state == "unknown" else None,
+    }
+
+
 def cmd_status(args: argparse.Namespace) -> int:
+    if args.review and not args.task:
+        raise ValueError("--review requires --task")
     db, store = _open_store(args)
     try:
         if args.task:
@@ -230,7 +260,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             detail["has_checkpoint"] = store.has_checkpoint(args.task)
             detail["approvals"] = store.approvals(args.task)
             detail["uncertain_effects"] = store.uncertain_effects(args.task)
-            _print(detail, as_json=True)
+            _print(_review_unknown(detail) if args.review else detail, as_json=True)
             return 0
         counts = store.counts()
         running = [
@@ -476,6 +506,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--task", default=None)
     p.add_argument("--json", action="store_true")
     p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--review", action="store_true", help="show operator review for --task")
     p.set_defaults(func=cmd_status)
 
     p = sub.add_parser("events", help="dump the event log")

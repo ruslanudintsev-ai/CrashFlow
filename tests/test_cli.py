@@ -480,3 +480,33 @@ def test_duration_ms_bounds_a_run(tmp_path):
     )
     assert time.monotonic() - started < 60
     assert json.loads(out)["claimed"] == 0
+
+def test_status_review_is_read_only_and_omits_payload(tmp_path):
+    db = tmp_path / "cf.db"
+    database = Database(db)
+    database.initialize()
+    store = TaskStore(database)
+    try:
+        store.add_task(spec("draft-42", payload={"raw_request": "private-payload"}))
+        token = store.claim("worker")[0].fencing_token
+        assert store.begin_uncertain_effect("draft-42", token, "save_draft", details={
+            "target": "local draft store", "content_key": "draft-42", "secret": "private-detail"
+        })
+        assert store.fail("draft-42", token, "connection lost")
+        _, out, _ = run_cli("status", "--task", "draft-42", "--review", db=db)
+        report = json.loads(out)
+        assert report["state"] == "unknown"
+        assert report["attempted_effects"][0]["target"] == "local draft store"
+        assert report["attempted_effects"][0]["content_key"] == "draft-42"
+        assert report["attempted_effects"][0]["started_at_utc"].endswith("+00:00")
+        assert "private-" not in out
+        assert "Do not retry" in report["guidance"]["multiple_or_inconclusive"]
+        assert store.get_task("draft-42").state == "unknown"
+        assert store.claim("another-worker") == []
+        _, original, _ = run_cli("status", "--task", "draft-42", db=db)
+        assert json.loads(original)["uncertain_effects"][0]["details"]["secret"] == "private-detail"
+        store.resolve_unknown("draft-42", outcome="succeeded")
+        _, out, _ = run_cli("status", "--task", "draft-42", "--review", db=db)
+        assert json.loads(out)["guidance"] is None
+    finally:
+        database.close()

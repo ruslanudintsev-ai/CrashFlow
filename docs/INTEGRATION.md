@@ -637,3 +637,17 @@ marked `crash`), and use fake data only.
   (full-batch lease tracking, pre-claim reclaim and isolated kill path).
 * While on `0.x`, minor versions may still change the CLI and storage schema;
   changes are recorded in [`CHANGELOG.md`](../CHANGELOG.md).
+
+### Operator review
+
+Run `python -m crashflow status --task post-42 --review` to see the unresolved
+action, its UTC start time, and optional `target` and `content_key` identifiers
+recorded by the integration. Use only non-sensitive identifiers for those fields.
+This view does not include raw payloads or arbitrary action details. It does not
+check the receiver, resolve the task, or authorize a retry.
+
+Check the authoritative receiver for the exact expected effect. One verified
+match supports resolution as succeeded. No match supports a retry only if the
+check is authoritative and the original write cannot still arrive. Multiple
+matches, an incomplete search, or a timeout mean stop and ask an operator;
+keep the task unknown rather than retrying automatically.
