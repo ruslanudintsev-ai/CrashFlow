@@ -262,6 +262,14 @@ heartbeat thread              → store.heartbeat() + timeout enforcement
 reaper thread                 → store.reclaim_expired()
 ```
 
+`run()` and `run_once()` share the same execution machinery. `run_once()`
+first runs one reclaim pass (so expired leases from dead workers are recovered
+even when nothing would be claimable yet), tracks every task in its claimed
+batch before execution, starts short-lived heartbeat and reaper threads, and
+executes the claimed tasks inline. Heartbeat renewal, task timeouts,
+cancellation/lease-loss polling, reaping and isolated-child force-kill
+therefore behave identically in both modes.
+
 In-flight leases are tracked in a small guarded dict. On shutdown the worker
 stops claiming, waits up to `shutdown_grace_ms` for in-flight work, then calls
 `store.release()` for whatever is left — a graceful release does **not** consume
@@ -293,13 +301,20 @@ the event log.
   `cancel_requested`/`error`, keep checkpoint), or `cancel()` abandons it.
   `requeue()` refuses `unknown` tasks and any target with an open marker.
   Reclaim parking persists the incremented `reclaims` counter in the same
-  update. `end_uncertain_effect(effect, checkpoint=...)` deletes the marker and
-  upserts the confirmed checkpoint in the **same** fenced transaction (and
-  emits one `uncertain_effect_end` event). A crash therefore either leaves the
-  marker open (parked `unknown`) or leaves the confirmed checkpoint durable;
-  there is no window where the marker is closed but the confirmation is not
-  recorded. Calling `end_uncertain_effect` without a checkpoint still has that
-  window and is only appropriate when the action was definitively rejected.
+  update. Both `begin_uncertain_effect()` and `end_uncertain_effect()` require
+  a non-empty string effect name (`HandlerError` in-process/isolated, store
+  `ValueError`). `end_uncertain_effect(effect, checkpoint=...)` validates the
+  effect name, requires a matching open marker, deletes it and upserts the
+  confirmed checkpoint in the **same** fenced transaction (and emits one
+  `uncertain_effect_end` event). If no matching marker is open the call raises
+  inside the transaction (rolling back without touching the checkpoint or
+  emitting an event) instead of reporting success. A crash therefore either
+  leaves the marker open (parked `unknown`) or leaves the confirmed checkpoint
+  durable; there is no window where the marker is closed but the confirmation
+  is not recorded. Calling `end_uncertain_effect` without a checkpoint still
+  has that window and is only appropriate when the action was definitively
+  rejected. In-process and isolated contexts update `ctx.state` only after the
+  fenced write succeeds.
 * **`approvals`** — one row per `(task_id, action)` with canonical JSON
   `details`, `decision`, `reason`. `request_approval` moves the task to
   `awaiting_approval`, clears owner/lease/fencing so the worker slot is freed,
@@ -312,10 +327,16 @@ the event log.
   an awaiting task with no pending approval row and cancel-flagged parked
   states. Decisions are bound to the action **and** the canonical JSON of
   `details`; omitted `details` canonicalise to `{}` everywhere (in-process and
-  isolated), `approval_decision(task_id, action, details=...)` always compares
-  content and returns no decision on a mismatch, and `request_approval` resets
-  any previous non-pending decision to `pending` so changed content always
-  needs fresh human review.
+  isolated), `approval_decision(task_id, action, details=..., fencing_token=...)`
+  always compares content and returns no decision on a mismatch, and
+  `request_approval` resets any previous non-pending decision to `pending` so
+  changed content always needs fresh human review. When a `fencing_token` is
+  supplied, the decision query joins `tasks` and returns a decision only while
+  the task is `running` under that exact token; `require_approval()` and the
+  isolated proxy pass their current token, so a stale worker whose lease was
+  reclaimed sees no decision and falls through to the fenced
+  `request_approval()` path (`LeaseLost`). The token-less form is a read-only
+  inspection helper.
 * **Event log privacy.** Every event `detail` is structural metadata only:
   task/worker ids, action/effect names, fixed reason codes (`handler_failed`,
   `lease_expired`, `released`, `uncertain_outcome`, `max_reclaims`, …), counts
@@ -345,9 +366,20 @@ process boundary. The child's real stdout is moved to stderr before handler
 code runs, so prints cannot corrupt protocol frames.
 
 The worker's executor loop polls the lease and a reader-thread queue every
-~50 ms while waiting for the child. On timeout, cancellation, lease loss or an
-error frame it returns or raises, and the `finally` block calls `proc.kill()`
-on the child — the only mechanism that stops a handler blocked inside a
-browser or network call. Fencing only removes the worker's right to write task
-state; it does not undo or stop an external action already in flight, which is
-why non-idempotent actions still need an uncertain-effect marker (§10).
+~50 ms while waiting for the child. For a proxied `call_external`, the parent
+runs the external client call in a daemon thread and queues its outcome, so
+the executor loop keeps polling lease loss and child liveness while the call is
+blocked. On timeout, cancellation, lease loss, child exit or an error frame it
+returns or raises, and the `finally` block calls `proc.kill()` on the child —
+the only mechanism that stops a handler blocked inside a browser or network
+call — while freeing the executor slot; late results from an abandoned
+external call are discarded. Cancellation and lease loss observed in the
+parent are re-raised rather than sent to the child, so the child is killed
+immediately; `ApprovalDenied` from `require_approval` is still forwarded as a
+handler-visible error. Fencing only removes the worker's right to write
+task state; it does not undo or stop an external action already in flight
+(including an abandoned parent-side call thread or a remote request that has
+already been sent), which is why non-idempotent actions still need an
+uncertain-effect marker (§10) and receiver guarantees. `require_approval`
+requests forward the current fencing token for the fenced approval-decision
+check described above.

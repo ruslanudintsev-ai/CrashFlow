@@ -73,4 +73,4 @@ crashflow --version
 
 The CLI prints `crashflow <version>`, while the distribution metadata follows
 PEP 440 and normalises pre-releases: `0.2.0-alpha.1` is published as
-`0.2.0a1`.
+`0.2.0a1`, and `0.2.0-alpha.2` normalises to `0.2.0a2`.

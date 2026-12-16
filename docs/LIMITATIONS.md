@@ -162,9 +162,10 @@ on systems CrashFlow does not control.
   task fences the old worker only at its next heartbeat/write and is unsafe for
   in-flight non-idempotent effects.
 * **Fencing is not stopping.** A fencing token prevents a stale worker from
-  writing task state; it does not stop, recall or undo an external action that
-  was already sent. Force-killing an isolated handler child stops the local
-  process, not remote effects or grandchild processes the handler spawned.
+  writing task state and from consuming an approval granted to another owner;
+  it does not stop, recall or undo an external action that was already sent.
+  Force-killing an isolated handler child stops the local process, not remote
+  effects or grandchild processes the handler spawned.
 * **In-process handlers can only be stopped cooperatively.** A thread blocked
   in a browser or network call ignores cancellation until it returns; its late
   result is fenced out, but the work is wasted. Use `register_isolated` /
@@ -172,17 +173,34 @@ on systems CrashFlow does not control.
 * **Force-stop limits.** `proc.kill()` targets the direct child process only
   (no job objects or process groups). If the worker itself is hard-killed, the
   isolated child is orphaned and exits at its next pipe write/`ctx.check()`, or
-  lingers if it never checks and the OS does not clean it up.
+  lingers if it never checks and the OS does not clean it up. A proxied
+  `ctx.call_external()` that is still blocked when the child is killed runs in
+  a parent-side daemon thread; CrashFlow frees the executor slot and discards
+  the late result, but cannot forcibly stop that Python thread or recall a
+  request that already reached the remote service. Use receiver guarantees or
+  an uncertain-effect marker for non-idempotent calls.
+* **Isolated force-stop and task timeouts also apply to `run_once()`.** Both
+  `run()` and `run_once()` track every claimed task, run reclaim passes,
+  heartbeat/timeout enforcement, lease-loss/cancellation polling and
+  child-kill support; `run_once()` starts short-lived support threads for its
+  single batch and still returns only after its claimed tasks finish or time
+  out.
 * **Checkpoints are hints, not proof.** A checkpoint records what the handler
   saved; after a crash the handler must still verify external state before
   trusting it or repeating a non-idempotent action.
-* **Atomic confirmation requires passing the state.** Calling
-  `end_uncertain_effect(effect, confirmed_state)` closes the marker and saves
-  the checkpoint in one transaction. Calling `end_uncertain_effect(effect)`
-  without a state and then `save_state()` separately still has a crash window
-  between the two writes; pass the confirmed state to `end_uncertain_effect`.
-  A crash *during* the external action, before the marker is closed, always
-  leaves the marker open and parks the task `unknown`.
+* **Atomic confirmation requires passing the state and a matching marker.**
+  Calling `end_uncertain_effect(effect, confirmed_state)` validates the state,
+  requires an open marker with that exact effect name, and closes the marker
+  while saving the checkpoint in one transaction. A wrong or empty effect name,
+  missing marker or stale lease raises (in-process/isolated `HandlerError`,
+  store `ValueError`) without changing `ctx.state` or the stored checkpoint;
+  an open marker left behind still parks the task `unknown`. `begin_uncertain_effect`
+  applies the same non-empty string name rule and raises the same error types.
+  Calling `end_uncertain_effect(effect)` without a state and then
+  `save_state()` separately still has a crash window between the two writes;
+  pass the confirmed state to `end_uncertain_effect`. A crash *during* the
+  external action, before the marker is closed, always leaves the marker open
+  and parks the task `unknown`.
 * **`PermanentError` clears markers.** Raising it while an external action may
   still have happened discards the reconciliation marker and fails the task.
   Handlers must only raise it when the outcome is definitively known to be
@@ -196,8 +214,11 @@ on systems CrashFlow does not control.
   and review those details.
 * **Approval decisions are only as good as the operator.** CrashFlow enforces
   that `awaiting_approval` tasks do not run until approved, that a decision for
-  different content cannot authorise a request, and that denials cancel them,
-  but it cannot verify that the approver checked the external state first.
+  different content cannot authorise a request, that a decision is consumed
+  only under the current `running` lease token (a stale worker that lost its
+  lease cannot resume on an old approval and gets `LeaseLost`), and that
+  denials cancel them, but it cannot verify that the approver checked the
+  external state first.
 * **No encryption at rest.** Payloads, checkpoints, approval details and
   uncertain-effect details are stored as plain JSON in the SQLite file and are
   visible via `status --task`. Do not store secrets or personal data in them.
@@ -243,6 +264,8 @@ on systems CrashFlow does not control.
 > followed by a retry can duplicate an effect that already happened. For a
 > non-idempotent action recorded by an open uncertain-effect marker, CrashFlow
 > parks the task in `unknown` instead of retrying automatically. Closing a
-> marker with `end_uncertain_effect(effect, confirmed_state)` records the
-> confirmation atomically with the close, and approval decisions bind to the
-> exact action and canonical request details.
+> marker with `end_uncertain_effect(effect, confirmed_state)` requires a
+> matching open marker, rejects invalid names without writing a checkpoint, and
+> records the confirmation atomically with the close, and approval decisions
+> bind to the exact action, canonical request details and the current running
+> lease token.

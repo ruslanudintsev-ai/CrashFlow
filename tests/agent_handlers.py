@@ -273,3 +273,65 @@ def checkpoint_then_raise(ctx: ExecutionContext) -> dict:
     if ctx.runs < 2:
         raise HandlerError("transient failure after checkpoint")
     return {"state": ctx.state}
+
+
+def approval_gated_side_effect(ctx: ExecutionContext) -> dict:
+    """Pause for approval, with optional per-worker file gates around it.
+
+    Gates let a test hold one worker before ``require_approval`` and another
+    after the approved decision, without the handler calling ``ctx.check()``
+    (simulating work blocked outside CrashFlow while its lease is reclaimed).
+    """
+    text = str(ctx.payload["text"])
+    worker = ctx.worker_id
+    before = (ctx.payload.get("gate_before") or {}).get(worker)
+    if before:
+        Path(str(before) + ".ready").write_text(str(os.getpid()), encoding="utf-8")
+        while not os.path.exists(before):
+            time.sleep(0.01)
+    ctx.require_approval("publish", {"text": text})
+    after = (ctx.payload.get("gate_after") or {}).get(worker)
+    if after:
+        Path(str(after) + ".approved").write_text(str(os.getpid()), encoding="utf-8")
+        while not os.path.exists(after):
+            time.sleep(0.01)
+    side = ctx.payload.get("side_file")
+    if side:
+        with open(side, "a", encoding="utf-8") as fh:
+            fh.write(worker + "\n")
+    return {"worker": worker, "text": text}
+
+
+def call_external_then_mark(ctx: ExecutionContext) -> dict:
+    """Call the configured external client, then write a post-call marker."""
+    _write_pid(ctx)
+    _signal_ready(ctx)
+    ctx.call_external("slow", {"tag": str(ctx.payload.get("text", "fake"))})
+    after = ctx.payload.get("after_file")
+    if after:
+        Path(after).write_text("returned", encoding="utf-8")
+    return {"called": True}
+
+
+def slow_isolated_handler(ctx: ExecutionContext) -> dict:
+    """Sleep without checking the lease, then record that it finished."""
+    _write_pid(ctx)
+    _signal_ready(ctx)
+    time.sleep(float(ctx.payload.get("seconds", 1.2)))
+    finished = ctx.payload.get("finished_file")
+    if finished:
+        Path(finished).write_text("finished", encoding="utf-8")
+    return {"finished": True}
+
+
+def close_wrong_effect(ctx: ExecutionContext) -> dict:
+    """Begin a marker, then try to close a different/unknown effect name."""
+    ctx.begin_uncertain_effect("publish", {"text": "fake"})
+    ctx.end_uncertain_effect("pubish", {"publish_confirmed": True})
+    return {"closed": True}
+
+
+def begin_effect_from_payload(ctx: ExecutionContext) -> dict:
+    """Try to open a marker using the raw payload value as the effect name."""
+    ctx.begin_uncertain_effect(ctx.payload.get("effect"))
+    return {"started": True}

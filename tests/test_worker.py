@@ -71,6 +71,52 @@ def test_run_once_returns_zero_when_all_threads_are_busy(store, registry):
     assert worker.run_once() == 0
 
 
+def test_run_once_batch_keeps_later_claims_leased(live_store, registry):
+    registry.register("quick", lambda _ctx: {"quick": True})
+    live_store.add_tasks(
+        [spec("a", "sleep", payload={"ms": 800}), spec("b", "quick")]
+    )
+    worker = Worker(
+        live_store,
+        registry,
+        _config(
+            "w1",
+            threads=2,
+            batch=2,
+            lease_ms=250,
+            heartbeat_ms=40,
+            reap_ms=40,
+            poll_ms=10,
+        ),
+    )
+    assert worker.run_once() == 2
+    assert live_store.get_task("a").state is TaskState.SUCCEEDED
+    b = live_store.get_task("b")
+    assert b.state is TaskState.SUCCEEDED
+    assert b.reclaims == 0
+    assert worker.stats.reclaims == 0
+    assert worker.stats.fenced_out == 0
+    assert live_store.verify() == []
+
+
+def test_run_once_reclaims_expired_leases_before_claiming(live_store, registry):
+    live_store.add_task(spec("reaped", "noop", lease_ms=1_000))
+    dead = live_store.claim("dead-worker")[0]
+    assert dead.id == "reaped"
+    live_store.db.write(
+        lambda conn: conn.execute(
+            "UPDATE tasks SET lease_expires_at = 1 WHERE id = 'reaped'"
+        )
+    )
+    worker = Worker(live_store, registry, _config("w1", reap_ms=10**9))
+    assert worker.run_once() == 1
+    row = live_store.get_task("reaped")
+    assert row.state is TaskState.SUCCEEDED
+    assert row.reclaims == 1
+    assert worker.stats.reclaims == 1
+    assert live_store.verify() == []
+
+
 def test_unknown_task_type_fails_permanently(store, registry, clock):
     store.add_tasks([spec("a", "does_not_exist"), spec("b", deps=["a"])])
     drain(store, registry, clock=clock)

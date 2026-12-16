@@ -1132,7 +1132,7 @@ class TaskStore:
         external effect that CrashFlow cannot undo or detect on its own.
         """
         now = self.clock.now_ms()
-        if not effect:
+        if not isinstance(effect, str) or not effect.strip():
             raise ValueError("effect name must be non-empty")
 
         def body(conn: sqlite3.Connection) -> bool:
@@ -1194,7 +1194,8 @@ class TaskStore:
         action).
         """
         now = self.clock.now_ms()
-        data = _json(checkpoint) if checkpoint is not _UNSET else None
+        if not isinstance(effect, str) or not effect.strip():
+            raise ValueError("effect name must be non-empty")
 
         def body(conn: sqlite3.Connection) -> bool:
             row = conn.execute(
@@ -1218,7 +1219,12 @@ class TaskStore:
                 "DELETE FROM uncertain_effects WHERE task_id = ? AND effect = ?",
                 (task_id, effect),
             )
-            if data is not None:
+            if cur.rowcount == 0:
+                raise ValueError(
+                    f"no open uncertain effect {effect!r} for task {task_id!r}"
+                )
+            if checkpoint is not _UNSET:
+                data = _json(checkpoint)
                 conn.execute(
                     "UPDATE tasks SET updated_at = ? WHERE id = ?",
                     (now, task_id),
@@ -1231,17 +1237,16 @@ class TaskStore:
                     " fencing_token = excluded.fencing_token",
                     (task_id, data, now, fencing_token),
                 )
-            if cur.rowcount:
-                self._event(
-                    conn,
-                    now,
-                    "uncertain_effect_end",
-                    task_id,
-                    worker_id,
-                    fencing_token,
-                    None,
-                    {"effect": effect},
-                )
+            self._event(
+                conn,
+                now,
+                "uncertain_effect_end",
+                task_id,
+                worker_id,
+                fencing_token,
+                None,
+                {"effect": effect},
+            )
             return True
 
         return self.db.write(body)
@@ -1263,7 +1268,12 @@ class TaskStore:
         ]
 
     def approval_decision(
-        self, task_id: str, action: str, *, details: dict | None = None
+        self,
+        task_id: str,
+        action: str,
+        *,
+        details: dict | None = None,
+        fencing_token: int | None = None,
     ) -> str | None:
         """Return the decision for ``(task_id, action)`` bound to exact content.
 
@@ -1271,11 +1281,26 @@ class TaskStore:
         compared against the canonical approval content. An approval granted
         for one payload/destination can therefore never authorise a different
         one (or a request that omits details) under the same action name.
+
+        When ``fencing_token`` is supplied, a decision is only returned while
+        the task is still running under that exact token; a stale worker sees
+        no decision and must go through the fenced ``request_approval`` path
+        (which stops it with ``LeaseLost``) instead of resuming on an old
+        approval.
         """
-        row = self.db.query_one(
-            "SELECT decision, details FROM approvals WHERE task_id = ? AND action = ?",
-            (task_id, action),
-        )
+        if fencing_token is None:
+            row = self.db.query_one(
+                "SELECT decision, details FROM approvals WHERE task_id = ? AND action = ?",
+                (task_id, action),
+            )
+        else:
+            row = self.db.query_one(
+                "SELECT a.decision, a.details FROM approvals a"
+                " JOIN tasks t ON t.id = a.task_id"
+                " WHERE a.task_id = ? AND a.action = ?"
+                " AND t.state = 'running' AND t.fencing_token = ?",
+                (task_id, action, fencing_token),
+            )
         if row is None:
             return None
         if row["details"] != _json(details or {}):
