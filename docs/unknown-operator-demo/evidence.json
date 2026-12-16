@@ -1,0 +1,269 @@
+[
+  {
+    "task": "one-match",
+    "worker_exit": 1,
+    "blocked": {
+      "approvals": [],
+      "attempt": 0,
+      "cancel_requested": false,
+      "created_at": 1797444033843,
+      "deps": [],
+      "error": "lease expired while external effect outcome was unknown: save_draft",
+      "fencing_token": null,
+      "finished_at": null,
+      "has_checkpoint": false,
+      "id": "one-match",
+      "idempotency_key": "task:one-match",
+      "lease_expires_at": null,
+      "lease_ms": null,
+      "max_attempts": 3,
+      "max_reclaims": 100,
+      "next_run_at": 0,
+      "owner": null,
+      "payload": {},
+      "pending_deps": 0,
+      "priority": 0,
+      "reclaims": 0,
+      "result": null,
+      "runs": 1,
+      "started_at": 1797444034010,
+      "state": "unknown",
+      "timeout_ms": null,
+      "type": "noop",
+      "uncertain_effects": [
+        {
+          "details": {
+            "content_key": "demo-one-match",
+            "target": "local draft store"
+          },
+          "effect": "save_draft",
+          "fencing_token": 1,
+          "started_at": 1797444034023
+        }
+      ],
+      "updated_at": 1797444035061
+    },
+    "matches": [
+      2
+    ],
+    "decision": {
+      "id": "one-match",
+      "state": "succeeded"
+    },
+    "final": {
+      "approvals": [],
+      "attempt": 0,
+      "cancel_requested": false,
+      "created_at": 1797444033843,
+      "deps": [],
+      "error": null,
+      "fencing_token": null,
+      "finished_at": 1797444035432,
+      "has_checkpoint": false,
+      "id": "one-match",
+      "idempotency_key": "task:one-match",
+      "lease_expires_at": null,
+      "lease_ms": null,
+      "max_attempts": 3,
+      "max_reclaims": 100,
+      "next_run_at": 0,
+      "owner": null,
+      "payload": {},
+      "pending_deps": 0,
+      "priority": 0,
+      "reclaims": 0,
+      "result": null,
+      "runs": 1,
+      "started_at": 1797444034010,
+      "state": "succeeded",
+      "timeout_ms": null,
+      "type": "noop",
+      "uncertain_effects": [],
+      "updated_at": 1797444035432
+    },
+    "after": [
+      2
+    ]
+  },
+  {
+    "task": "confirmed-absent",
+    "worker_exit": 1,
+    "blocked": {
+      "approvals": [],
+      "attempt": 0,
+      "cancel_requested": false,
+      "created_at": 1797444035661,
+      "deps": [],
+      "error": "lease expired while external effect outcome was unknown: save_draft",
+      "fencing_token": null,
+      "finished_at": null,
+      "has_checkpoint": false,
+      "id": "confirmed-absent",
+      "idempotency_key": "task:confirmed-absent",
+      "lease_expires_at": null,
+      "lease_ms": null,
+      "max_attempts": 3,
+      "max_reclaims": 100,
+      "next_run_at": 0,
+      "owner": null,
+      "payload": {},
+      "pending_deps": 0,
+      "priority": 0,
+      "reclaims": 0,
+      "result": null,
+      "runs": 1,
+      "started_at": 1797444035838,
+      "state": "unknown",
+      "timeout_ms": null,
+      "type": "noop",
+      "uncertain_effects": [
+        {
+          "details": {
+            "content_key": "demo-confirmed-absent",
+            "target": "local draft store"
+          },
+          "effect": "save_draft",
+          "fencing_token": 1,
+          "started_at": 1797444035854
+        }
+      ],
+      "updated_at": 1797444036881
+    },
+    "matches": [],
+    "decision": {
+      "id": "confirmed-absent",
+      "state": "pending"
+    },
+    "final": {
+      "approvals": [],
+      "attempt": 0,
+      "cancel_requested": false,
+      "created_at": 1797444035661,
+      "deps": [],
+      "error": null,
+      "fencing_token": null,
+      "finished_at": 1797444037417,
+      "has_checkpoint": false,
+      "id": "confirmed-absent",
+      "idempotency_key": "task:confirmed-absent",
+      "lease_expires_at": null,
+      "lease_ms": null,
+      "max_attempts": 3,
+      "max_reclaims": 100,
+      "next_run_at": 0,
+      "owner": null,
+      "payload": {},
+      "pending_deps": 0,
+      "priority": 0,
+      "reclaims": 0,
+      "result": {
+        "saved": true
+      },
+      "runs": 2,
+      "started_at": 1797444037402,
+      "state": "succeeded",
+      "timeout_ms": null,
+      "type": "noop",
+      "uncertain_effects": [],
+      "updated_at": 1797444037417
+    },
+    "after": [
+      2
+    ]
+  },
+  {
+    "task": "duplicate",
+    "worker_exit": 1,
+    "blocked": {
+      "approvals": [],
+      "attempt": 0,
+      "cancel_requested": false,
+      "created_at": 1797444037633,
+      "deps": [],
+      "error": "lease expired while external effect outcome was unknown: save_draft",
+      "fencing_token": null,
+      "finished_at": null,
+      "has_checkpoint": false,
+      "id": "duplicate",
+      "idempotency_key": "task:duplicate",
+      "lease_expires_at": null,
+      "lease_ms": null,
+      "max_attempts": 3,
+      "max_reclaims": 100,
+      "next_run_at": 0,
+      "owner": null,
+      "payload": {},
+      "pending_deps": 0,
+      "priority": 0,
+      "reclaims": 0,
+      "result": null,
+      "runs": 1,
+      "started_at": 1797444037799,
+      "state": "unknown",
+      "timeout_ms": null,
+      "type": "noop",
+      "uncertain_effects": [
+        {
+          "details": {
+            "content_key": "demo-duplicate",
+            "target": "local draft store"
+          },
+          "effect": "save_draft",
+          "fencing_token": 1,
+          "started_at": 1797444037812
+        }
+      ],
+      "updated_at": 1797444038844
+    },
+    "matches": [
+      2,
+      3
+    ],
+    "decision": null,
+    "final": {
+      "approvals": [],
+      "attempt": 0,
+      "cancel_requested": false,
+      "created_at": 1797444037633,
+      "deps": [],
+      "error": "lease expired while external effect outcome was unknown: save_draft",
+      "fencing_token": null,
+      "finished_at": null,
+      "has_checkpoint": false,
+      "id": "duplicate",
+      "idempotency_key": "task:duplicate",
+      "lease_expires_at": null,
+      "lease_ms": null,
+      "max_attempts": 3,
+      "max_reclaims": 100,
+      "next_run_at": 0,
+      "owner": null,
+      "payload": {},
+      "pending_deps": 0,
+      "priority": 0,
+      "reclaims": 0,
+      "result": null,
+      "runs": 1,
+      "started_at": 1797444037799,
+      "state": "unknown",
+      "timeout_ms": null,
+      "type": "noop",
+      "uncertain_effects": [
+        {
+          "details": {
+            "content_key": "demo-duplicate",
+            "target": "local draft store"
+          },
+          "effect": "save_draft",
+          "fencing_token": 1,
+          "started_at": 1797444037812
+        }
+      ],
+      "updated_at": 1797444038844
+    },
+    "after": [
+      2,
+      3
+    ]
+  }
+]
