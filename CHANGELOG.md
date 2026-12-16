@@ -4,6 +4,51 @@ All notable changes to CrashFlow are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/); pre-1.0 releases may still change
 the CLI and storage schema between minor versions.
 
+## [0.2.0-alpha.2] - 2026-12-16
+
+Follow-up alpha for the independent audit of `0.2.0-alpha.1` (B1–B4 in
+[`docs/DEFECTS.md`](docs/DEFECTS.md)). Prepared on `main`; publishing the
+GitHub release `v0.2.0-alpha.2` triggers the Trusted Publishing workflow.
+PEP 440 normalises the version to `0.2.0a2`; install with
+`python -m pip install crashflow==0.2.0a2` once published.
+
+### Fixed
+
+- **Fenced approval decisions.** `approval_decision(..., fencing_token=...)`
+  only returns a decision while the task is still `running` under that exact
+  token. `ExecutionContext.require_approval()` and the isolated proxy pass
+  their current token, so a stale worker whose lease was reclaimed after
+  approval cannot resume and keep performing side effects; it falls through to
+  the fenced `request_approval()` path and receives `LeaseLost` (an isolated
+  child is killed).
+- **Non-blocking isolated external proxy.** A child's proxied
+  `ctx.call_external()` no longer blocks the parent executor loop: the external
+  call runs in a daemon thread while the parent polls lease loss and child
+  liveness every ~50 ms. Timeout, cancellation, lease loss or child exit kills
+  the child and frees the executor slot even while the external call is still
+  blocked; a late abandoned result is discarded. The parent thread itself
+  cannot be force-killed, so receiver guarantees and uncertain-effect markers
+  remain required for the external operation.
+- **Strict uncertain-effect close.** `end_uncertain_effect()` validates the
+  effect name, requires a matching open marker, and raises instead of
+  returning `True` or writing a checkpoint when no marker matches. An invalid
+  or non-serialisable checkpoint leaves `ctx.state`, the stored checkpoint and
+  the open marker unchanged, both in-process and across the isolated protocol.
+- **`Worker.run_once()` parity.** `run_once()` now runs heartbeat/timeout
+  enforcement, cancellation/lease-loss polling and the reaper for the duration
+  of the batch, so task timeouts, lease loss and isolated-child force-kills
+  behave the same as under `run()`.
+- **Wheel smoke script cleanup on Windows.** `scripts/wheel_agent_smoke.py`
+  closes its SQLite database before the temporary directory exits, so the
+  package smoke check succeeds on Windows as well as POSIX.
+
+### Quality
+
+- 8 new regression tests (380 total) covering fenced approval decisions at
+  store, in-process worker and isolated-child levels; external-call timeout
+  killing and executor release; `run_once()` timeout/kill; and missing-marker
+  close behavior in-process, in the store and in an isolated child.
+
 ## [0.2.0-alpha.1] - 2026-12-15
 
 Follow-up alpha for the independent `0.2.0-alpha` release audit (A1–A8 in
@@ -156,6 +201,7 @@ First public alpha release. Published to PyPI as
 - Independent adversarial audit D1–D27 recorded in
   [`docs/DEFECTS.md`](docs/DEFECTS.md), each defect pinned by a regression test.
 
+[0.2.0-alpha.2]: https://github.com/ruslanudintsev-ai/CrashFlow/releases/tag/v0.2.0-alpha.2
 [0.2.0-alpha.1]: https://github.com/ruslanudintsev-ai/CrashFlow/releases/tag/v0.2.0-alpha.1
 [0.2.0-alpha]: https://github.com/ruslanudintsev-ai/CrashFlow/releases/tag/v0.2.0-alpha
 [0.1.0-alpha]: https://github.com/ruslanudintsev-ai/CrashFlow/releases/tag/v0.1.0-alpha

@@ -71,6 +71,18 @@ The `0.2.0-alpha` audit hardened four edges of the same contract:
   `UncertainOutcome.details`, checkpoint/approval/effect details or operator
   reasons — verified by canary tests.
 
+The `0.2.0-alpha.1` audit hardened four more edges (B1–B4 in
+[`DEFECTS.md`](DEFECTS.md)):
+
+* approval decisions are fenced to the caller's current lease token, so a stale
+  worker cannot resume on an approval granted to an earlier owner;
+* the isolated `call_external` proxy runs the external call off the executor
+  loop so timeout/cancel/lease loss still kills the child and frees the slot;
+* `end_uncertain_effect()` requires a matching open marker and raises without
+  writing a checkpoint when the name is wrong or missing;
+* `Worker.run_once()` enforces heartbeat/timeouts, lease loss, reaping and
+  isolated-child kills just like `run()`.
+
 ---
 
 ## 3. Public API
@@ -144,6 +156,11 @@ counts tasks that parked in `awaiting_approval`; `unknown` counts tasks parked
 by `UncertainOutcome` (a handler exception that raises with an open marker is
 parked inside `store.fail()` and counted as `failed`).
 
+`Worker.run_once()` executes one claimed batch inline but runs the same
+heartbeat/timeout, cancellation/lease-loss polling, reaper and isolated-child
+kill support for the duration of the call; CLI `run --once` uses threaded
+`run()`. Both enforce `timeout_ms` and leases identically.
+
 ### 3.2 CLI
 
 ```bash
@@ -203,12 +220,19 @@ Methods:
 * `ctx.save_state(state=None)` / `ctx.state` — durable checkpoint (§5).
 * `ctx.begin_uncertain_effect(name, details=None)` /
   `ctx.end_uncertain_effect(name, state=None)` — marker around a non-idempotent
-  action; passing `state` atomically saves the confirmed checkpoint (§6).
+  action; passing `state` atomically saves the confirmed checkpoint (§6). The
+  name must be a non-empty string and `end_uncertain_effect` requires a matching
+  open marker; otherwise it raises `HandlerError` (store: `ValueError`) without
+  changing `ctx.state` or writing a checkpoint.
 * `ctx.require_approval(action, details=None)` — human gate (§8).
 * `ctx.call_external(operation, params, suffix="")` — idempotent external call
   through the configured `ExternalClient` (stable key derived from the task,
   fencing token attached). Not required for agents that talk to their own
-  services directly.
+  services directly. In an isolated child the call is proxied through the
+  parent, which runs the external call in a daemon thread so timeout/lease loss
+  can still kill the child; an abandoned call thread may keep running and the
+  remote effect may still land — use receiver guarantees or an uncertain-effect
+  marker for non-idempotent operations.
 
 ### 4.2 Raising
 
@@ -270,12 +294,15 @@ outcome, approval and checkpointed page walking.
   worker); constructing `ExecutionContext` manually without a store raises
   `HandlerError`.
 * `ctx.end_uncertain_effect("publish", confirmed_state)` deletes the marker and
-  upserts the confirmed checkpoint in the same fenced transaction. A crash
-  before it leaves the marker open (task parks `unknown`); a crash after it
-  finds the confirmed checkpoint already durable (next attempt verifies). This
-  removes the old crash window between `end_uncertain_effect()` and a separate
-  `save_state()`. Closing the marker without passing `state` still has that
-  window — pass the confirmed state whenever the outcome is known.
+  upserts the confirmed checkpoint in the same fenced transaction. It validates
+  the checkpoint first, requires a matching open marker, and leaves `ctx.state`
+  and the stored checkpoint untouched if the close fails (wrong/empty effect
+  name, no open marker, stale lease). A crash before it leaves the marker open
+  (task parks `unknown`); a crash after it finds the confirmed checkpoint
+  already durable (next attempt verifies). This removes the old crash window
+  between `end_uncertain_effect()` and a separate `save_state()`. Closing the
+  marker without passing `state` still has that window — pass the confirmed
+  state whenever the outcome is known.
 * On recovery, verify a confirmed checkpoint **before** writing any draft or
   intermediate state. The reference `approval_publish()` checks
   `publish_confirmed` and the external page first; overwriting a confirmed
@@ -376,6 +403,10 @@ outcome must be `succeeded`, `failed` or `retry` (otherwise `ValueError`).
 
 If the handler closes the marker with `end_uncertain_effect()` before failing
 (e.g. the site definitively rejected the request), normal retry policy applies.
+The effect name must match an open marker exactly: closing a typo or an effect
+that was already closed raises `HandlerError` (store: `ValueError`), does not
+write a checkpoint, and leaves any open marker in place; the handler's
+exception path then parks the task `unknown` because that marker is still open.
 
 ---
 
@@ -384,12 +415,16 @@ If the handler closes the marker with `end_uncertain_effect()` before failing
 **Does:**
 
 * A task is never lost and never runs with an unmet dependency.
-* A stale worker can never write task state (fencing on every write).
+* A stale worker can never write task state (fencing on every write) and
+  cannot resume from an approval granted to another owner: `require_approval`
+  checks the decision only under the current `running` lease token, otherwise
+  it hits the fenced request path and raises `LeaseLost`.
 * A task whose non-idempotent action was in flight when anything went wrong is
   parked `unknown`, not retried.
 * `end_uncertain_effect(effect, state)` makes closing the marker and saving the
   confirmed checkpoint one atomic fenced write, so a crash cannot land between
-  "action confirmed" and "checkpoint says so".
+  "action confirmed" and "checkpoint says so"; a close without a matching open
+  marker raises and writes nothing.
 * Checkpoints, approvals and markers are cleaned up on terminal transitions and
   their contents never appear in the event log (only structural metadata such
   as names, fixed reason codes and counters appears).
@@ -427,6 +462,14 @@ ctx.require_approval("publish", {"text": text})   # details are for the operator
 * `store.deny(task_id, action, reason=...)` → approval `"denied"`, task
   `cancelled`, checkpoint/approvals/markers cleared, dependents `blocked`.
 * `require_approval` raises `ApprovalDenied` when it sees a denied decision.
+* `require_approval` consults `approval_decision(..., fencing_token=<current>)`,
+  which returns a decision only while the task is still `running` under that
+  exact token. A worker whose lease expired and was reclaimed (even after an
+  approval was granted for the earlier attempt) sees no decision; it falls
+  through to the fenced `request_approval`, gets fenced out and raises
+  `LeaseLost` instead of resuming. In an isolated handler the parent observes
+  the fenced request and kills the child. Store/operator inspection may call
+  `approval_decision` without a token as a read-only helper.
 * CLI: `python -m crashflow approve|deny ID ACTION [--reason ...]`.
 * Approval decisions are per `(task_id, action)` **and** the canonical JSON of
   the `details` passed to `require_approval`. Omitting `details` means `{}`
@@ -481,6 +524,16 @@ browser call. A fenced store call proxied from the child also marks the local
 lease lost and aborts the parent loop immediately, killing the child instead of
 sending `LeaseLost` back where a handler could catch and swallow it.
 
+A proxied `ctx.call_external()` does not block that parent loop: the parent
+runs the external client call in a daemon thread and waits on its outcome while
+continuing to poll lease loss and child liveness every ~50 ms. On timeout,
+cancellation, lease loss or child exit the child is killed and the executor
+slot freed even if the external call is still blocked. The abandoned daemon
+thread cannot be force-killed from Python and may return later; its result is
+discarded, and if the call reached the remote service the effect may already
+have happened. Receiver guarantees and the uncertain-effect marker pattern
+below are still required.
+
 **Fencing is not stopping.** A fencing token only removes a stale worker's
 right to write task state. It does not stop, undo or recall an external action
 that was already sent or is being performed by another process. Force-killing
@@ -498,6 +551,11 @@ Limits of force-stop, stated honestly:
 
 * `proc.kill()` kills the direct child only; it does not kill grandchildren.
   The handler (agent) is responsible for not leaking subprocesses it spawns.
+* A proxied external call aborted by timeout/cancel/lease loss leaves a
+  parent-side daemon thread blocked in the client call until that call returns
+  or is cancelled by the client; CrashFlow discards its result and frees the
+  worker slot, but cannot forcibly stop the thread or recall a request that
+  already reached the external service.
 * If the **worker process itself** is hard-killed (`SIGKILL` / `os._exit`), the
   isolated child is orphaned; it terminates on its next RPC/`ctx.check()` when
   the pipe is gone, but a child that never checks may linger until the OS or
@@ -543,9 +601,9 @@ that inserts a new row on every publish (`tests/agent_handlers.py`):
 
 | Test file | Covers |
 | --- | --- |
-| `tests/test_checkpoints_approvals.py` | checkpoint fencing/restore/cleanup, retry resume, approval pause/approve/deny/cancel, approval content binding (including omitted/empty details) and changed-content re-approval, cancel-aware approval transitions and atomic approve/deny, confirmed-checkpoint-before-draft recovery, privacy canaries |
-| `tests/test_uncertain_effects.py` | fail/timeout/reclaim/release with open marker → `unknown`, no retries, persisted reclaim count, cancel-aware unknown parking, resolve succeeded/failed/retry clearing flags/errors, `UncertainOutcome`, requeue refusal for unknown/running/open markers, cleared marker retries normally, atomic end+checkpoint fencing/validation, event-log privacy canaries |
-| `tests/test_isolated_handlers.py` | real child processes: happy path, noisy stdout, proxied external calls, timeout/cancel/lease-loss force kill, fenced proxied write kills a child that catches `LeaseLost`, approval pause/resume and content binding, crash after publish, real crash right after atomic end (retry verifies, no duplicate), approval crash recovery, checkpoint resume after crash |
+| `tests/test_checkpoints_approvals.py` | checkpoint fencing/restore/cleanup, retry resume, approval pause/approve/deny/cancel, approval content binding (including omitted/empty details), changed-content re-approval, fenced approval decisions (store, in-process stale worker), cancel-aware approval transitions and atomic approve/deny, confirmed-checkpoint-before-draft recovery, privacy canaries |
+| `tests/test_uncertain_effects.py` | fail/timeout/reclaim/release with open marker → `unknown`, no retries, persisted reclaim count, cancel-aware unknown parking, resolve succeeded/failed/retry clearing flags/errors, `UncertainOutcome`, requeue refusal for unknown/running/open markers, cleared marker retries normally, atomic end+checkpoint fencing/validation, strict matching-marker close (store and context), event-log privacy canaries |
+| `tests/test_isolated_handlers.py` | real child processes: happy path, noisy stdout, proxied external calls, non-blocking external-call timeout/kill freeing the executor, timeout/cancel/lease-loss force kill, `run_once()` timeout/kill, fenced proxied write kills a child that catches `LeaseLost`, stale isolated worker cannot resume on an old approval, approval pause/resume and content binding, wrong effect close parks `unknown` without checkpoint, crash after publish, real crash right after atomic end (retry verifies, no duplicate), approval crash recovery, checkpoint resume after crash |
 | `tests/test_agent_integration.py` | CLI end-to-end with worker processes hard-killed mid-publish and mid-page-walk, reaper parking `unknown`, approval round-trip and denial, resolve outcomes |
 
 All four files run in the default CI test step (they are deliberately not
@@ -562,6 +620,9 @@ marked `crash`), and use fake data only.
   supported integration surface; internal modules may change before 1.0.
 * `0.2.0-alpha` (`0.2.0a0` on PyPI) is the first release containing this
   integration surface. `0.2.0-alpha.1` (`0.2.0a1` on PyPI) is the follow-up
-  release containing the `0.2.0-alpha` audit fixes.
+  release containing the `0.2.0-alpha` audit fixes. `0.2.0-alpha.2`
+  (`0.2.0a2`) contains the `0.2.0-alpha.1` audit fixes (B1–B4): fenced
+  approval decisions, non-blocking isolated external proxy, strict
+  matching-marker close and `run_once()` parity.
 * While on `0.x`, minor versions may still change the CLI and storage schema;
   changes are recorded in [`CHANGELOG.md`](../CHANGELOG.md).

@@ -8,6 +8,11 @@ in the published `0.2.0-alpha`**. They are fixed on `main` and included in
 `0.2.0-alpha.1` (`0.2.0a1` on PyPI); each entry records its regression test.
 The `0.2.0a0` artifact on PyPI still contains the audit findings.
 
+Section 6 records findings from the independent audit of the published
+`0.2.0-alpha.1` artifact. They were reproduced against that code and are fixed
+on `main` for `0.2.0-alpha.2` (`0.2.0a2` once published); each entry records
+its regression test. The published `0.2.0a1` artifact still contains them.
+
 Section 3 lists design decisions that were made *up front* to avoid a class of
 defect — they are not included above, because nothing was ever broken by them.
 
@@ -691,3 +696,116 @@ These do not affect runtime behaviour but make the release artifact's
 documentation inaccurate.
 
 Fixed on `main` in documentation only: `isolate.py` describes the actual `python -c` launch, README reports the current collected test count (372 after the audit regression tests), and ARCHITECTURE/INTEGRATION/CHANGELOG reflect the fixes above. The published `0.2.0a0` artifact retains the old wording.
+
+---
+
+## 6. `0.2.0-alpha.1` audit findings (B1–B4)
+
+Independent audit of the published `0.2.0-alpha.1` artifact with focus on
+approval, `unknown` parking and isolated-handler killing. All four were
+reproduced against that release and are fixed on `main` for
+`0.2.0-alpha.2`; the published `0.2.0a1` artifact still contains them.
+
+### B1 — Stale worker can consume an old approval and keep doing side effects *(Medium, fixed in 0.2.0-alpha.2)*
+
+`TaskStore.approval_decision(task_id, action, details=...)` read the
+`approvals` row without checking whether the caller still owned the task.
+`ExecutionContext.require_approval()` and the isolated proxy called it that way,
+so a worker acting under an expired/reclaimed lease could see `"approved"` and
+continue. Scenario: worker W1 claims the task after approval, blocks before
+`require_approval`, and its lease expires; the reaper returns the task to
+`pending`, W2 claims it and completes the approved action, then W1 reaches
+`require_approval`, reads the same approval row and proceeds to its own side
+effects. Fencing eventually rejects W1's task-state writes, but the local
+action has already happened.
+
+Fix: `approval_decision()` accepts a keyword-only `fencing_token`. When
+supplied, the query joins `tasks` and returns a decision only while
+`t.state='running' AND t.fencing_token=?`; otherwise it returns `None`.
+`ExecutionContext.require_approval()` and the isolated
+`_isolated_request` pass their current token, so a stale caller sees no
+decision and falls through to the fenced `request_approval()` path, which
+returns `False` and raises `LeaseLost`. On the isolated path the parent marks
+the lease lost and kills the child. The token-less form remains a read-only
+inspection helper; workers never use it without a token.
+
+Pinned by
+`tests/test_checkpoints_approvals.py::test_approval_decision_is_fenced_when_token_is_supplied`,
+`tests/test_checkpoints_approvals.py::test_stale_worker_cannot_resume_on_old_approval_in_process`
+and
+`tests/test_isolated_handlers.py::test_isolated_stale_worker_cannot_resume_on_old_approval`.
+
+### B2 — Isolated child blocked in proxied `ctx.call_external()` could not be force-killed on timeout *(Medium, fixed in 0.2.0-alpha.2)*
+
+When an isolated child requested `call_external`, the parent's
+`_run_isolated()` handled `_isolated_request` synchronously and executed
+`self.external.call(...)` inline in the executor thread. If that external call
+blocked, timeout/cancellation/lease-loss could not be observed by the parent
+poll loop, the child was not killed, the executor slot stayed occupied, and
+`proc.kill()` was deferred until the external call returned (which could be
+never). The heartbeat could mark the task failed/lease lost, but the worker
+remained wedged.
+
+Fix: `_wait_external_call()` runs the external call in a per-claim daemon
+thread and puts its outcome on a small queue. The parent loop polls
+`inflight.lease.check()` and child liveness every ~50 ms while waiting; if the
+lease is lost, the child exits, or a timeout/cancel fires, it raises/returns,
+the `finally` block kills the child and the executor slot is freed. A result
+arriving after abandonment is discarded. The call still uses the same stable
+idempotency key and fencing token, and the remote operation may still land:
+the parent Python thread cannot be force-killed, so receiver guarantees and
+uncertain-effect markers remain necessary for non-idempotent calls.
+
+Pinned by
+`tests/test_isolated_handlers.py::test_timeout_kills_child_blocked_in_proxied_external_call`.
+
+### B3 — `end_uncertain_effect()` returned success and wrote a checkpoint without a matching open marker *(Low, fixed in 0.2.0-alpha.2)*
+
+The old `TaskStore.end_uncertain_effect()` accepted an empty name, executed
+`DELETE FROM uncertain_effects WHERE task_id=? AND effect=?`, ignored a zero
+row count (the event was emitted only `if cur.rowcount`), then upserted the
+checkpoint whenever one was passed and returned `True`. Calling
+`ctx.end_uncertain_effect("pubish", {"publish_confirmed": True})` for an open
+`"publish"` marker therefore returned success, left the real `"publish"` marker
+open, and wrote a misleading confirmed checkpoint; `ExecutionContext` had also
+already assigned `self.state = state` before the store call, and the isolated
+proxy did the same before its RPC.
+
+Fix: both `begin_uncertain_effect()` and `end_uncertain_effect()` require a
+non-empty string effect name. `end_uncertain_effect()` checks the fence first,
+deletes the exact marker, and raises `ValueError` inside the transaction when
+`rowcount == 0`, before any checkpoint upsert/event; the transaction rolls
+back, so the marker and previous checkpoint remain unchanged. `_json` runs
+inside the same transaction for the same reason. In-process and isolated
+contexts validate JSON before calling, assign `state` only after the store/RPC
+succeeds, and translate store `TypeError`/`ValueError`/`RecursionError` into
+`HandlerError` (preserving the missing-marker message across the process
+boundary).
+
+Pinned by
+`tests/test_uncertain_effects.py::test_end_uncertain_effect_requires_matching_open_marker`,
+`tests/test_uncertain_effects.py::test_context_end_uncertain_effect_wrong_name_cannot_write_checkpoint`
+and
+`tests/test_isolated_handlers.py::test_isolated_wrong_effect_end_parks_unknown_without_checkpoint`.
+
+### B4 — `Worker.run_once()` ignored heartbeat, timeout, reclaim and isolated kills *(Low, fixed in 0.2.0-alpha.2)*
+
+`Worker.run_once()` claimed and executed tasks inline with no heartbeat or
+reaper support threads. A task timeout was never enforced, leases were not
+renewed, cancellation/lease-loss was not polled during handler execution, the
+reaper did not run, and an isolated child could not be force-killed for the
+duration of the call — while the CLI's `run --once` went through threaded
+`run()`, so the Python API and CLI behaved differently.
+
+Fix: `run_once()` starts short-lived daemon heartbeat and reaper threads for
+the claimed batch (with a local stop event instead of the shared run stop
+event), executes the claims inline, and joins the support threads in a
+`finally` block. The heartbeat loop enforces task timeout and lease loss,
+the isolated loop observes timeout/lease loss and kills the child, and the
+reaper runs as under `run()`. Behaviour now matches `run()` for a batch and
+returns the number of tasks processed.
+
+Pinned by
+`tests/test_isolated_handlers.py::test_isolated_run_once_enforces_timeout_and_kills_child`,
+where a child sleeping for 2 s with a 200 ms task timeout is killed promptly
+and `run_once()` returns well before the handler would finish.

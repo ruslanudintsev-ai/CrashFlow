@@ -419,6 +419,50 @@ def test_end_uncertain_effect_is_fenced_and_never_touches_checkpoint(store):
     assert store.uncertain_effects("t") == []
 
 
+def test_end_uncertain_effect_requires_matching_open_marker(store):
+    store.add_task(spec("t"))
+    claim = store.claim("w1")[0]
+    token = claim.fencing_token
+    assert store.save_checkpoint("t", token, {"stage": "saved"})
+
+    with pytest.raises(ValueError, match="effect name"):
+        store.end_uncertain_effect("t", token, "")
+    with pytest.raises(ValueError, match="effect name"):
+        store.end_uncertain_effect("t", token, "   ")
+    with pytest.raises(ValueError, match="no open uncertain effect"):
+        store.end_uncertain_effect(
+            "t", token, "publish", checkpoint={"publish_confirmed": True}
+        )
+    assert store.load_checkpoint("t") == {"stage": "saved"}
+    assert store.uncertain_effects("t") == []
+
+    assert store.begin_uncertain_effect("t", token, "publish")
+    with pytest.raises(ValueError, match="no open uncertain effect"):
+        store.end_uncertain_effect(
+            "t", token, "pubish", checkpoint={"publish_confirmed": True}
+        )
+    assert [e["effect"] for e in store.uncertain_effects("t")] == ["publish"]
+    assert store.load_checkpoint("t") == {"stage": "saved"}
+    assert not any(
+        e["event"] == "uncertain_effect_end" for e in store.events(task_id="t")
+    )
+
+    # A stale token is still reported as fenced out, not as a missing marker.
+    assert (
+        store.end_uncertain_effect("t", token + 99, "publish", checkpoint={"stale": True})
+        is False
+    )
+    assert [e["effect"] for e in store.uncertain_effects("t")] == ["publish"]
+    assert store.load_checkpoint("t") == {"stage": "saved"}
+
+    assert store.end_uncertain_effect(
+        "t", token, "publish", checkpoint={"publish_confirmed": True}
+    )
+    assert store.uncertain_effects("t") == []
+    assert store.load_checkpoint("t") == {"publish_confirmed": True}
+    assert store.verify() == []
+
+
 def test_context_end_uncertain_effect_invalid_state_keeps_marker_open(store):
     store.add_task(spec("t"))
     claim = store.claim("w1")[0]
@@ -447,6 +491,37 @@ def test_context_end_uncertain_effect_invalid_state_keeps_marker_open(store):
     ctx.end_uncertain_effect("publish", {"publish_confirmed": True})
     assert store.uncertain_effects("t") == []
     assert store.load_checkpoint("t") == {"publish_confirmed": True}
+
+
+def test_context_end_uncertain_effect_wrong_name_cannot_write_checkpoint(store):
+    store.add_task(spec("t"))
+    claim = store.claim("w1")[0]
+    ctx = ExecutionContext(
+        task_id="t",
+        task_type="noop",
+        payload={},
+        attempt=claim.attempt,
+        runs=claim.runs,
+        fencing_token=claim.fencing_token,
+        idempotency_key="task:t",
+        worker_id="w1",
+        lease_ms=10_000,
+        lease=LeaseState("t", claim.fencing_token),
+        clock=store.clock,
+        store=store,
+    )
+    ctx.save_state({"stage": "draft"})
+    ctx.begin_uncertain_effect("publish")
+    with pytest.raises(HandlerError, match="no open uncertain effect"):
+        ctx.end_uncertain_effect("pubish", {"publish_confirmed": True})
+    assert ctx.state == {"stage": "draft"}
+    assert store.load_checkpoint("t") == {"stage": "draft"}
+    assert [e["effect"] for e in store.uncertain_effects("t")] == ["publish"]
+
+    ctx.end_uncertain_effect("publish", {"publish_confirmed": True})
+    assert ctx.state == {"publish_confirmed": True}
+    assert store.load_checkpoint("t") == {"publish_confirmed": True}
+    assert store.uncertain_effects("t") == []
 
 
 # --------------------------------------------------- event log privacy canaries

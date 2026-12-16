@@ -3,18 +3,23 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
+from pathlib import Path
 
 import pytest
 
 from crashflow.errors import TaskNotFound
 from crashflow.handlers import HandlerRegistry, default_registry
+from crashflow.worker import Worker, WorkerConfig
 from tests.agent_handlers import (
+    approval_gated_side_effect,
     approval_publish,
     checkpoint_then_raise,
     site_count,
     site_publish,
 )
-from tests.helpers import drain, spec
+from tests.helpers import drain, spec, wait_for
 
 # ---------------------------------------------------------------- checkpoints
 
@@ -392,6 +397,42 @@ def test_approval_bound_to_action_and_exact_content_with_empty_details(store):
     assert store.verify() == []
 
 
+def test_approval_decision_is_fenced_when_token_is_supplied(store):
+    store.add_task(spec("a"))
+    first = store.claim("w1")[0]
+    details = {"text": "fake content"}
+    assert store.request_approval("a", first.fencing_token, "publish", details=details)
+    assert store.approve("a", "publish") is True
+    second = store.claim("w2")[0]
+    assert second.fencing_token != first.fencing_token
+    assert (
+        store.approval_decision(
+            "a", "publish", details=details, fencing_token=second.fencing_token
+        )
+        == "approved"
+    )
+    assert (
+        store.approval_decision(
+            "a", "publish", details=details, fencing_token=first.fencing_token
+        )
+        is None
+    )
+    assert (
+        store.approval_decision(
+            "a", "publish", details=details, fencing_token=second.fencing_token + 99
+        )
+        is None
+    )
+    assert store.release("w2", [("a", second.fencing_token)]) == 1
+    assert (
+        store.approval_decision(
+            "a", "publish", details=details, fencing_token=second.fencing_token
+        )
+        is None
+    )
+    assert store.verify() == []
+
+
 def test_changed_content_requires_fresh_approval_in_worker(store, clock):
     def variant_action(ctx):
         variants = list(ctx.payload["variants"])
@@ -426,6 +467,68 @@ def test_changed_content_requires_fresh_approval_in_worker(store, clock):
     grants = [e for e in store.events(task_id="post") if e["event"] == "approval_granted"]
     assert len(grants) == 2
     assert store.verify() == []
+
+
+def test_stale_worker_cannot_resume_on_old_approval_in_process(live_store, tmp_path):
+    registry = HandlerRegistry()
+    registry.register("approval_gated", approval_gated_side_effect)
+    side = tmp_path / "side.txt"
+    before = tmp_path / "w1.before"
+    after = tmp_path / "w2.after"
+    payload = {
+        "text": "fake approved content",
+        "side_file": str(side),
+        "gate_before": {"w1": str(before)},
+        "gate_after": {"w2": str(after)},
+    }
+    live_store.add_task(spec("post", "approval_gated", payload=payload, lease_ms=100))
+
+    def config(worker_id: str) -> WorkerConfig:
+        return WorkerConfig(
+            worker_id=worker_id,
+            threads=1,
+            batch=1,
+            heartbeat_ms=10**9,
+            reap_ms=10**9,
+            install_signal_handlers=False,
+        )
+
+    setup = Worker(live_store, registry, config("setup"))
+    assert setup.run_once() == 1
+    assert live_store.get_task("post").state == "awaiting_approval"
+    assert live_store.approve("post", "publish") is True
+
+    w1 = Worker(live_store, registry, config("w1"))
+    w1_thread = threading.Thread(target=w1.run_once)
+    w1_thread.start()
+    wait_for(
+        lambda: Path(str(before) + ".ready").exists(),
+        what="w1 to block before require_approval",
+    )
+    time.sleep(0.2)
+    assert live_store.reclaim_expired() == 1
+    assert live_store.get_task("post").state == "pending"
+
+    w2 = Worker(live_store, registry, config("w2"))
+    w2_thread = threading.Thread(target=w2.run_once)
+    w2_thread.start()
+    wait_for(
+        lambda: Path(str(after) + ".approved").exists(),
+        what="w2 to pass approval with the current lease",
+    )
+
+    before.write_text("go", encoding="utf-8")
+    w1_thread.join(timeout=10)
+    assert not w1_thread.is_alive()
+    assert w1.stats.lease_lost == 1
+    assert not side.exists()
+
+    after.write_text("go", encoding="utf-8")
+    w2_thread.join(timeout=10)
+    assert not w2_thread.is_alive()
+    assert side.read_text(encoding="utf-8").splitlines() == ["w2"]
+    assert live_store.get_task("post").state == "succeeded"
+    assert live_store.verify() == []
 
 
 def test_approval_request_after_cancel_wins_over_parking(store):

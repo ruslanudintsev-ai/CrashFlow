@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from typing import TYPE_CHECKING, Any
@@ -246,22 +247,27 @@ class ExecutionContext:
             raise HandlerError("uncertain effects require a handler context bound to a store")
         has_state = state is not None
         if has_state:
-            self.state = state
+            try:
+                json.dumps(state, separators=(",", ":"), sort_keys=True, default=str)
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise HandlerError(f"checkpoint is not JSON-serialisable: {exc}") from exc
         try:
             ended = self._store.end_uncertain_effect(
                 self.task_id,
                 self.fencing_token,
                 effect,
-                **({"checkpoint": self.state} if has_state else {}),
+                **({"checkpoint": state} if has_state else {}),
                 worker_id=self.worker_id,
             )
-        except (TypeError, ValueError) as exc:
-            raise HandlerError(f"checkpoint is not JSON-serialisable: {exc}") from exc
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise HandlerError(str(exc)) from exc
         if not ended:
             self.lease.mark_lost()
             raise LeaseLost(
                 f"lease for task {self.task_id!r} was lost while closing effect {effect!r}"
             )
+        if has_state:
+            self.state = state
 
     # ------------------------------------------------------------- approvals
 
@@ -280,7 +286,12 @@ class ExecutionContext:
         if self._store is None:
             raise HandlerError("approvals require a handler context bound to a store")
         details = details or {}
-        decision = self._store.approval_decision(self.task_id, action, details=details)
+        decision = self._store.approval_decision(
+            self.task_id,
+            action,
+            details=details,
+            fencing_token=self.fencing_token,
+        )
         if decision == "approved":
             return
         if decision == "denied":

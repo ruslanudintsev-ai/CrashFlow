@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -15,8 +17,21 @@ from tests.helpers import drain, pid_alive, spec, wait_for
 BROWSER = "tests.agent_handlers:browser_publish"
 
 
+class BlockingExternal:
+    """Fake external client that blocks until the test releases it."""
+
+    def __init__(self) -> None:
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def call(self, **kwargs):
+        self.started.set()
+        self.release.wait(5)
+        return {"echo": kwargs.get("params", {}).get("tag"), "blocking": True}
+
+
 @contextmanager
-def running_worker(store, registry, **overrides):
+def running_worker(store, registry, *, external=None, **overrides):
     config_kwargs = {
         "worker_id": "w-iso",
         "threads": 1,
@@ -29,9 +44,7 @@ def running_worker(store, registry, **overrides):
         "install_signal_handlers": False,
     }
     config_kwargs.update(overrides)
-    worker = Worker(store, registry, WorkerConfig(**config_kwargs))
-    import threading
-
+    worker = Worker(store, registry, WorkerConfig(**config_kwargs), external=external)
     thread = threading.Thread(target=worker.run, daemon=True)
     thread.start()
     try:
@@ -530,4 +543,212 @@ def test_fenced_child_write_kills_child_instead_of_letting_it_continue(live_stor
     )
     assert live_store.reclaim_expired() == 1
     assert live_store.get_task("t").state is TaskState.PENDING
+    assert live_store.verify() == []
+
+
+def test_timeout_kills_child_blocked_in_proxied_external_call(live_store, tmp_path):
+    registry = HandlerRegistry()
+    registry.register_isolated("slowcall", "tests.agent_handlers:call_external_then_mark")
+    registry.register("quick", lambda _ctx: {"quick": True})
+    pid_file = tmp_path / "child.pid"
+    ready_file = tmp_path / "ready"
+    after_file = tmp_path / "after"
+    live_store.add_task(
+        spec(
+            "blocked-call",
+            "slowcall",
+            timeout_ms=300,
+            max_attempts=1,
+            payload={
+                "pid_file": str(pid_file),
+                "ready_file": str(ready_file),
+                "after_file": str(after_file),
+                "text": "fake blocking call",
+            },
+        )
+    )
+    live_store.add_task(spec("next", "quick"))
+    blocking = BlockingExternal()
+    with running_worker(
+        live_store,
+        registry,
+        external=blocking,
+        lease_ms=2_000,
+        heartbeat_ms=50,
+        reap_ms=10**9,
+    ) as worker:
+        try:
+            pid = _read_pid(pid_file)
+            wait_for(lambda: blocking.started.is_set(), what="external call to start")
+            wait_for(
+                lambda: live_store.get_task("blocked-call").state == "failed",
+                what="blocked call task to time out",
+            )
+            wait_for(lambda: not pid_alive(pid), what="blocked child to be killed")
+            # The single executor slot must be free while the external call is
+            # still blocked in the parent.
+            wait_for(
+                lambda: live_store.get_task("next").state == "succeeded",
+                what="next task to run on the freed executor",
+            )
+            assert not blocking.release.is_set()
+            assert not after_file.exists()
+            row = live_store.get_task("blocked-call")
+            assert row.error is not None and "timeout" in row.error
+            assert worker.stats.timeouts >= 1
+        finally:
+            blocking.release.set()
+    assert live_store.verify() == []
+
+
+def test_isolated_run_once_enforces_timeout_and_kills_child(live_store, tmp_path):
+    registry = HandlerRegistry()
+    registry.register_isolated("slow", "tests.agent_handlers:slow_isolated_handler")
+    pid_file = tmp_path / "child.pid"
+    ready_file = tmp_path / "ready"
+    finished_file = tmp_path / "finished"
+    live_store.add_task(
+        spec(
+            "slow-once",
+            "slow",
+            timeout_ms=200,
+            max_attempts=1,
+            payload={
+                "pid_file": str(pid_file),
+                "ready_file": str(ready_file),
+                "finished_file": str(finished_file),
+                "seconds": 2.0,
+            },
+        )
+    )
+    worker = Worker(
+        live_store,
+        registry,
+        WorkerConfig(
+            worker_id="w1",
+            threads=1,
+            lease_ms=2_000,
+            heartbeat_ms=40,
+            reap_ms=10**9,
+            poll_ms=10,
+            install_signal_handlers=False,
+        ),
+    )
+    started = time.monotonic()
+    assert worker.run_once() == 1
+    elapsed = time.monotonic() - started
+    pid = _read_pid(pid_file)
+    wait_for(lambda: not pid_alive(pid), what="timed out child to be killed")
+    row = live_store.get_task("slow-once")
+    assert row.state == "failed"
+    assert row.error is not None and "timeout" in row.error
+    assert worker.stats.timeouts >= 1
+    assert not finished_file.exists()
+    assert elapsed < 1.2, f"run_once blocked for {elapsed:.2f}s past the task timeout"
+    assert live_store.verify() == []
+
+
+def test_isolated_stale_worker_cannot_resume_on_old_approval(live_store, tmp_path):
+    from tests.agent_handlers import approval_gated_side_effect
+
+    before = tmp_path / "before"
+    after = tmp_path / "after"
+    side = tmp_path / "side"
+    live_store.add_task(
+        spec(
+            "post",
+            "approval_gated",
+            lease_ms=100,
+            payload={
+                "text": "fake isolated gated post",
+                "gate_before": {"w1": str(before)},
+                "gate_after": {"w2": str(after)},
+                "side_file": str(side),
+            },
+        )
+    )
+    setup_registry = HandlerRegistry()
+    setup_registry.register("approval_gated", approval_gated_side_effect)
+    setup_worker = Worker(
+        live_store,
+        setup_registry,
+        WorkerConfig(worker_id="setup", threads=1, install_signal_handlers=False),
+    )
+    assert setup_worker.run_once() == 1
+    assert live_store.get_task("post").state == "awaiting_approval"
+    assert live_store.approve("post", "publish") is True
+
+    registry = HandlerRegistry()
+    registry.register_isolated(
+        "approval_gated", "tests.agent_handlers:approval_gated_side_effect"
+    )
+    w1 = Worker(
+        live_store,
+        registry,
+        WorkerConfig(
+            worker_id="w1",
+            threads=1,
+            heartbeat_ms=10**9,
+            reap_ms=10**9,
+            install_signal_handlers=False,
+        ),
+    )
+    w2 = Worker(
+        live_store,
+        registry,
+        WorkerConfig(
+            worker_id="w2",
+            threads=1,
+            heartbeat_ms=10**9,
+            reap_ms=10**9,
+            install_signal_handlers=False,
+        ),
+    )
+    w1_thread = threading.Thread(target=w1.run_once, daemon=True)
+    w1_thread.start()
+    wait_for(before.with_name(before.name + ".ready").exists, timeout=10, what="w1 stdin gate")
+    ready_text = before.with_name(before.name + ".ready").read_text(encoding="utf-8").strip()
+    w1_pid = int(ready_text)
+    assert pid_alive(w1_pid)
+    time.sleep(0.2)
+    assert live_store.reclaim_expired() == 1
+    assert live_store.get_task("post").state == "pending"
+
+    w2_thread = threading.Thread(target=w2.run_once, daemon=True)
+    w2_thread.start()
+    wait_for(after.with_name(after.name + ".approved").exists, timeout=10, what="w2 gate")
+    before.write_text("go", encoding="utf-8")
+    w1_thread.join(timeout=10)
+    assert not w1_thread.is_alive()
+    assert w1.stats.lease_lost == 1
+    wait_for(lambda: not pid_alive(w1_pid), timeout=10, what="stale child to be killed")
+    assert not side.exists()
+
+    after.write_text("go", encoding="utf-8")
+    w2_thread.join(timeout=10)
+    assert not w2_thread.is_alive()
+    row = live_store.get_task("post")
+    assert row.state == "succeeded"
+    assert side.read_text(encoding="utf-8").splitlines() == ["w2"]
+    assert live_store.verify() == []
+
+
+def test_isolated_wrong_effect_end_parks_unknown_without_checkpoint(live_store):
+    registry = HandlerRegistry()
+    registry.register_isolated("wrongend", "tests.agent_handlers:close_wrong_effect")
+    live_store.add_task(spec("post", "wrongend", max_attempts=3))
+    worker = Worker(
+        live_store,
+        registry,
+        WorkerConfig(worker_id="w1", threads=1, install_signal_handlers=False),
+    )
+    assert worker.run_once() == 1
+    row = live_store.get_task("post")
+    assert row.state == "unknown"
+    assert [e["effect"] for e in live_store.uncertain_effects("post")] == ["publish"]
+    assert live_store.load_checkpoint("post") == {}
+    assert row.result is None
+    assert row.error is not None and "no open uncertain effect" in row.error
+    assert worker.run_once() == 0
+    assert live_store.claim("w2") == []
     assert live_store.verify() == []

@@ -194,8 +194,10 @@ class Worker:
     def run_once(self) -> int:
         """Claim one batch and execute it inline. Returns tasks processed.
 
-        Intended for tests and for ``--once`` style scripting; it deliberately
-        bypasses the threads so behaviour is easy to reason about.
+        Intended for tests and for ``--once`` style scripting. Execution is
+        inline, but heartbeat, task timeout, cancellation/lease-loss polling and
+        the reaper run for the duration of the call, so configured timeouts and
+        force-kill of isolated children behave the same as under :meth:`run`.
         """
         free = max(0, self.config.threads - len(self._state.inflight))
         if free <= 0:
@@ -206,12 +208,33 @@ class Worker:
             lease_ms=self.config.lease_ms,
             types=self.config.types,
         )
+        if not claims:
+            return 0
+        support_stop = threading.Event()
+        support_threads: list[threading.Thread] = []
+        for name, target in (
+            ("heartbeat", self._heartbeat_loop),
+            ("reaper", self._reaper_loop),
+        ):
+            thread = threading.Thread(
+                target=target,
+                args=(support_stop,),
+                name=f"once-{name}",
+                daemon=True,
+            )
+            thread.start()
+            support_threads.append(thread)
         processed = 0
-        for claim in claims:
-            self.stats.claimed += 1
-            self._execute(self._track(claim))
-            processed += 1
-        return processed
+        try:
+            for claim in claims:
+                self.stats.claimed += 1
+                self._execute(self._track(claim))
+                processed += 1
+            return processed
+        finally:
+            support_stop.set()
+            for thread in support_threads:
+                thread.join(timeout=1.0)
 
     # ------------------------------------------------------------------- threads
 
@@ -561,7 +584,10 @@ class Worker:
                         action=msg.get("action"),
                     )
                 try:
-                    value = self._isolated_request(inflight, msg)
+                    if op == "call_external":
+                        value = self._wait_external_call(inflight, proc, msg)
+                    else:
+                        value = self._isolated_request(inflight, msg)
                 except LeaseLost:
                     # The fenced store call proved this attempt no longer owns
                     # the task: abort now and kill the child in ``finally``
@@ -592,6 +618,63 @@ class Worker:
                 except OSError:  # pragma: no cover - defensive
                     pass
             reader.join(timeout=1.0)
+
+    def _wait_external_call(
+        self, inflight: _Inflight, proc: subprocess.Popen, msg: dict
+    ) -> Any:
+        """Proxy one external call without blocking the child's stop path.
+
+        The call itself runs in a short-lived daemon thread; this loop keeps
+        polling the lease every ~50 ms so timeout, cancellation or lease loss
+        aborts the runner and kills the child even while the external client is
+        slow or hung. A late result from the abandoned thread is discarded.
+        """
+        claim = inflight.claim
+        inflight.lease.check()
+        if self.external is None:
+            raise HandlerError("this worker has no external client configured")
+        suffix = str(msg.get("suffix", ""))
+        key = f"{claim.idempotency_key}#{suffix}" if suffix else claim.idempotency_key
+        operation = str(msg.get("operation", ""))
+        params = msg.get("params") or {}
+        outcome: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=1)
+
+        def _call() -> None:
+            try:
+                outcome.put(
+                    (
+                        "ok",
+                        self.external.call(
+                            idempotency_key=key,
+                            fencing_token=claim.fencing_token,
+                            operation=operation,
+                            params=params,
+                        ),
+                    )
+                )
+            except BaseException as exc:  # transferred back to the child
+                outcome.put(("error", exc))
+
+        threading.Thread(
+            target=_call, name=f"external-{claim.id}", daemon=True
+        ).start()
+        while True:
+            inflight.lease.check()
+            if proc.poll() is not None and outcome.empty():
+                raise HandlerError(
+                    f"isolated handler {claim.type!r} exited with code"
+                    f" {proc.returncode} while waiting for an external call"
+                )
+            try:
+                kind, value = outcome.get(timeout=0.05)
+                break
+            except queue.Empty:
+                continue
+        if kind == "error":
+            if isinstance(value, Exception):
+                raise value
+            raise HandlerError(f"external call failed: {type(value).__name__}: {value}")
+        return value
 
     def _isolated_request(self, inflight: _Inflight, msg: dict) -> Any:
         claim = inflight.claim
@@ -630,16 +713,22 @@ class Worker:
                     **kwargs,
                     worker_id=worker_id,
                 )
-            except (TypeError, ValueError) as exc:
-                raise HandlerError(f"checkpoint is not JSON-serialisable: {exc}") from exc
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise HandlerError(str(exc)) from exc
             if not ended:
                 inflight.lease.mark_lost()
                 raise LeaseLost(f"lease for task {claim.id!r} was lost")
             return None
         if op == "require_approval":
+            inflight.lease.check()
             action = str(msg.get("action", ""))
             details = msg.get("details") or {}
-            decision = self.store.approval_decision(claim.id, action, details=details)
+            decision = self.store.approval_decision(
+                claim.id,
+                action,
+                details=details,
+                fencing_token=claim.fencing_token,
+            )
             if decision == "approved":
                 return None
             if decision == "denied":
@@ -655,25 +744,14 @@ class Worker:
                 inflight.lease.mark_lost()
                 raise LeaseLost(f"lease for task {claim.id!r} was lost")
             raise ApprovalPending(action)
-        if op == "call_external":
-            inflight.lease.check()
-            if self.external is None:
-                raise HandlerError("this worker has no external client configured")
-            suffix = str(msg.get("suffix", ""))
-            key = f"{claim.idempotency_key}#{suffix}" if suffix else claim.idempotency_key
-            return self.external.call(
-                idempotency_key=key,
-                fencing_token=claim.fencing_token,
-                operation=str(msg.get("operation", "")),
-                params=msg.get("params") or {},
-            )
         raise HandlerError(f"unknown isolated-handler request {op!r}")
 
     # ----------------------------------------------------------------- heartbeat
 
-    def _heartbeat_loop(self) -> None:
+    def _heartbeat_loop(self, stop_event: threading.Event | None = None) -> None:
         interval = self.config.heartbeat_ms / 1000.0
-        while not self._stop.wait(interval):
+        stop = stop_event or self._stop
+        while not stop.wait(interval):
             try:
                 self._heartbeat_once()
             except Exception as exc:  # pragma: no cover - defensive
@@ -724,10 +802,11 @@ class Worker:
 
     # -------------------------------------------------------------------- reaper
 
-    def _reaper_loop(self) -> None:
+    def _reaper_loop(self, stop_event: threading.Event | None = None) -> None:
         interval = self.config.reap_ms / 1000.0
+        stop = stop_event or self._stop
         last_checkpoint = time.monotonic()
-        while not self._stop.wait(interval):
+        while not stop.wait(interval):
             try:
                 self.stats.reclaims += self.store.reclaim_expired()
             except Exception as exc:  # pragma: no cover - defensive

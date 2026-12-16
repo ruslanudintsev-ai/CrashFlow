@@ -68,6 +68,7 @@ def main() -> None:
         assert store.load_checkpoint(task.id) == {}
         assert store.uncertain_effects(task.id) == []
 
+        database.close()
         print(f"agent wheel smoke passed (imported {imported_from})")
 
 
