@@ -165,7 +165,7 @@ All 13 audit checks pass (`ok: true`): `no_lost_tasks`, `all_tasks_terminal`,
 `lock_injection_happened` — the last two fail the run if the chaos could not be
 injected at all, so a pass is not vacuous.
 
-The test suite is **380 tests**, all passing (`python -m pytest`, ≈ 150 s).
+The test suite is **385 tests**, all passing (`python -m pytest`, ≈ 150 s).
 The same chaos harness runs on every push in GitHub Actions on
 `ubuntu-latest`; its report is uploaded as the `loadtest-report` artifact.
 

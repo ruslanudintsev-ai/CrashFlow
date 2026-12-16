@@ -710,8 +710,11 @@ def test_isolated_stale_worker_cannot_resume_on_old_approval(live_store, tmp_pat
     ready_text = before.with_name(before.name + ".ready").read_text(encoding="utf-8").strip()
     w1_pid = int(ready_text)
     assert pid_alive(w1_pid)
-    time.sleep(0.2)
-    assert live_store.reclaim_expired() == 1
+    wait_for(
+        lambda: live_store.reclaim_expired() == 1,
+        timeout=10,
+        what="w1 lease to expire",
+    )
     assert live_store.get_task("post").state == "pending"
 
     w2_thread = threading.Thread(target=w2.run_once, daemon=True)
@@ -751,4 +754,68 @@ def test_isolated_wrong_effect_end_parks_unknown_without_checkpoint(live_store):
     assert row.error is not None and "no open uncertain effect" in row.error
     assert worker.run_once() == 0
     assert live_store.claim("w2") == []
+    assert live_store.verify() == []
+
+
+def test_cancel_kills_child_blocked_in_proxied_external_call(live_store, tmp_path):
+    registry = HandlerRegistry()
+    registry.register_isolated("slowcall", "tests.agent_handlers:call_external_then_mark")
+    pid_file = tmp_path / "child.pid"
+    ready_file = tmp_path / "ready"
+    after_file = tmp_path / "after"
+    live_store.add_task(
+        spec(
+            "blocked-cancel",
+            "slowcall",
+            payload={
+                "pid_file": str(pid_file),
+                "ready_file": str(ready_file),
+                "after_file": str(after_file),
+                "text": "fake blocking call to cancel",
+            },
+        )
+    )
+    blocking = BlockingExternal()
+    with running_worker(
+        live_store,
+        registry,
+        external=blocking,
+        lease_ms=2_000,
+        heartbeat_ms=50,
+        reap_ms=10**9,
+    ) as worker:
+        try:
+            pid = _read_pid(pid_file)
+            wait_for(lambda: blocking.started.is_set(), what="external call to start")
+            assert live_store.cancel("blocked-cancel") == "cancel_requested"
+            wait_for(
+                lambda: live_store.get_task("blocked-cancel").state == "cancelled",
+                timeout=10,
+                what="blocked call task to be cancelled",
+            )
+            wait_for(lambda: not pid_alive(pid), what="blocked child to be killed")
+            assert not after_file.exists()
+            assert worker.stats.cancelled >= 1
+            assert not blocking.release.is_set()
+        finally:
+            blocking.release.set()
+    assert live_store.verify() == []
+
+
+def test_isolated_begin_invalid_effect_name_is_rejected(live_store):
+    registry = HandlerRegistry()
+    registry.register_isolated("badbegin", "tests.agent_handlers:begin_effect_from_payload")
+    live_store.add_task(
+        spec("post", "badbegin", max_attempts=1, payload={"effect": 123})
+    )
+    worker = Worker(
+        live_store,
+        registry,
+        WorkerConfig(worker_id="w1", threads=1, install_signal_handlers=False),
+    )
+    assert worker.run_once() == 1
+    row = live_store.get_task("post")
+    assert row.state == "failed"
+    assert row.error == "HandlerError: effect name must be non-empty"
+    assert live_store.uncertain_effects("post") == []
     assert live_store.verify() == []

@@ -263,10 +263,12 @@ reaper thread                 → store.reclaim_expired()
 ```
 
 `run()` and `run_once()` share the same execution machinery. `run_once()`
-starts short-lived heartbeat and reaper threads for its batch and executes the
-claimed tasks inline, so heartbeat renewal, task timeouts, cancellation/lease
-loss polling, reaping and isolated-child force-kill behave identically in both
-modes.
+first runs one reclaim pass (so expired leases from dead workers are recovered
+even when nothing would be claimable yet), tracks every task in its claimed
+batch before execution, starts short-lived heartbeat and reaper threads, and
+executes the claimed tasks inline. Heartbeat renewal, task timeouts,
+cancellation/lease-loss polling, reaping and isolated-child force-kill
+therefore behave identically in both modes.
 
 In-flight leases are tracked in a small guarded dict. On shutdown the worker
 stops claiming, waits up to `shutdown_grace_ms` for in-flight work, then calls
@@ -299,9 +301,11 @@ the event log.
   `cancel_requested`/`error`, keep checkpoint), or `cancel()` abandons it.
   `requeue()` refuses `unknown` tasks and any target with an open marker.
   Reclaim parking persists the incremented `reclaims` counter in the same
-  update. `end_uncertain_effect(effect, checkpoint=...)` validates the effect
-  name, requires a matching open marker, deletes it and upserts the confirmed
-  checkpoint in the **same** fenced transaction (and emits one
+  update. Both `begin_uncertain_effect()` and `end_uncertain_effect()` require
+  a non-empty string effect name (`HandlerError` in-process/isolated, store
+  `ValueError`). `end_uncertain_effect(effect, checkpoint=...)` validates the
+  effect name, requires a matching open marker, deletes it and upserts the
+  confirmed checkpoint in the **same** fenced transaction (and emits one
   `uncertain_effect_end` event). If no matching marker is open the call raises
   inside the transaction (rolling back without touching the checkpoint or
   emitting an event) instead of reporting success. A crash therefore either
@@ -369,7 +373,10 @@ blocked. On timeout, cancellation, lease loss, child exit or an error frame it
 returns or raises, and the `finally` block calls `proc.kill()` on the child —
 the only mechanism that stops a handler blocked inside a browser or network
 call — while freeing the executor slot; late results from an abandoned
-external call are discarded. Fencing only removes the worker's right to write
+external call are discarded. Cancellation and lease loss observed in the
+parent are re-raised rather than sent to the child, so the child is killed
+immediately; `ApprovalDenied` from `require_approval` is still forwarded as a
+handler-visible error. Fencing only removes the worker's right to write
 task state; it does not undo or stop an external action already in flight
 (including an abandoned parent-side call thread or a remote request that has
 already been sent), which is why non-idempotent actions still need an

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -505,8 +504,11 @@ def test_stale_worker_cannot_resume_on_old_approval_in_process(live_store, tmp_p
         lambda: Path(str(before) + ".ready").exists(),
         what="w1 to block before require_approval",
     )
-    time.sleep(0.2)
-    assert live_store.reclaim_expired() == 1
+    wait_for(
+        lambda: live_store.reclaim_expired() == 1,
+        timeout=10,
+        what="w1 lease to expire",
+    )
     assert live_store.get_task("post").state == "pending"
 
     w2 = Worker(live_store, registry, config("w2"))

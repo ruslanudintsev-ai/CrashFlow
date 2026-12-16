@@ -329,3 +329,9 @@ def close_wrong_effect(ctx: ExecutionContext) -> dict:
     ctx.begin_uncertain_effect("publish", {"text": "fake"})
     ctx.end_uncertain_effect("pubish", {"publish_confirmed": True})
     return {"closed": True}
+
+
+def begin_effect_from_payload(ctx: ExecutionContext) -> dict:
+    """Try to open a marker using the raw payload value as the effect name."""
+    ctx.begin_uncertain_effect(ctx.payload.get("effect"))
+    return {"started": True}

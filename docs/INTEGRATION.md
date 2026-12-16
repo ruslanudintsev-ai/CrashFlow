@@ -79,9 +79,12 @@ The `0.2.0-alpha.1` audit hardened four more edges (B1–B4 in
 * the isolated `call_external` proxy runs the external call off the executor
   loop so timeout/cancel/lease loss still kills the child and frees the slot;
 * `end_uncertain_effect()` requires a matching open marker and raises without
-  writing a checkpoint when the name is wrong or missing;
+  writing a checkpoint when the name is wrong or missing; both marker methods
+  enforce the non-empty string effect-name rule in-process and in isolated
+  children;
 * `Worker.run_once()` enforces heartbeat/timeouts, lease loss, reaping and
-  isolated-child kills just like `run()`.
+  isolated-child kills just like `run()`; it tracks every task in a claimed
+  batch and reaps expired leases before claiming.
 
 ---
 
@@ -156,10 +159,11 @@ counts tasks that parked in `awaiting_approval`; `unknown` counts tasks parked
 by `UncertainOutcome` (a handler exception that raises with an open marker is
 parked inside `store.fail()` and counted as `failed`).
 
-`Worker.run_once()` executes one claimed batch inline but runs the same
-heartbeat/timeout, cancellation/lease-loss polling, reaper and isolated-child
-kill support for the duration of the call; CLI `run --once` uses threaded
-`run()`. Both enforce `timeout_ms` and leases identically.
+`Worker.run_once()` runs one reclaim pass, tracks every task in one claimed
+batch, and executes the batch inline while running the same heartbeat/timeout,
+cancellation/lease-loss polling, reaper and isolated-child kill support for the
+duration of the call; CLI `run --once` uses threaded `run()`. Both enforce
+`timeout_ms` and leases identically.
 
 ### 3.2 CLI
 
@@ -229,10 +233,10 @@ Methods:
   through the configured `ExternalClient` (stable key derived from the task,
   fencing token attached). Not required for agents that talk to their own
   services directly. In an isolated child the call is proxied through the
-  parent, which runs the external call in a daemon thread so timeout/lease loss
-  can still kill the child; an abandoned call thread may keep running and the
-  remote effect may still land — use receiver guarantees or an uncertain-effect
-  marker for non-idempotent operations.
+  parent, which runs the external call in a daemon thread so timeout, cancel or
+  lease loss can still kill the child; an abandoned call thread may keep
+  running and the remote effect may still land — use receiver guarantees or an
+  uncertain-effect marker for non-idempotent operations.
 
 ### 4.2 Raising
 
@@ -297,7 +301,9 @@ outcome, approval and checkpointed page walking.
   upserts the confirmed checkpoint in the same fenced transaction. It validates
   the checkpoint first, requires a matching open marker, and leaves `ctx.state`
   and the stored checkpoint untouched if the close fails (wrong/empty effect
-  name, no open marker, stale lease). A crash before it leaves the marker open
+  name, no open marker, stale lease); `begin_uncertain_effect()` applies the
+  same non-empty string name rule and raises `HandlerError` for an invalid name
+  in-process and in an isolated child. A crash before it leaves the marker open
   (task parks `unknown`); a crash after it finds the confirmed checkpoint
   already durable (next attempt verifies). This removes the old crash window
   between `end_uncertain_effect()` and a separate `save_state()`. Closing the
@@ -520,9 +526,13 @@ stderr, so it cannot corrupt the protocol.
 
 On timeout, cancellation or lease loss the parent loop (which polls the lease
 every ~50 ms) calls `proc.kill()` on the child, even if it is blocked inside a
-browser call. A fenced store call proxied from the child also marks the local
-lease lost and aborts the parent loop immediately, killing the child instead of
-sending `LeaseLost` back where a handler could catch and swallow it.
+browser call. Cancellation and lease loss observed in the parent are re-raised
+out of that loop rather than sent to the child, so the child is killed
+immediately without a catchable cancellation frame (`ApprovalDenied` from
+`require_approval` is still forwarded as a handler-visible error). A fenced
+store call proxied from the child also marks the local lease lost and aborts
+the parent loop immediately, killing the child instead of sending `LeaseLost`
+back where a handler could catch and swallow it.
 
 A proxied `ctx.call_external()` does not block that parent loop: the parent
 runs the external client call in a daemon thread and waits on its outcome while
@@ -602,8 +612,8 @@ that inserts a new row on every publish (`tests/agent_handlers.py`):
 | Test file | Covers |
 | --- | --- |
 | `tests/test_checkpoints_approvals.py` | checkpoint fencing/restore/cleanup, retry resume, approval pause/approve/deny/cancel, approval content binding (including omitted/empty details), changed-content re-approval, fenced approval decisions (store, in-process stale worker), cancel-aware approval transitions and atomic approve/deny, confirmed-checkpoint-before-draft recovery, privacy canaries |
-| `tests/test_uncertain_effects.py` | fail/timeout/reclaim/release with open marker → `unknown`, no retries, persisted reclaim count, cancel-aware unknown parking, resolve succeeded/failed/retry clearing flags/errors, `UncertainOutcome`, requeue refusal for unknown/running/open markers, cleared marker retries normally, atomic end+checkpoint fencing/validation, strict matching-marker close (store and context), event-log privacy canaries |
-| `tests/test_isolated_handlers.py` | real child processes: happy path, noisy stdout, proxied external calls, non-blocking external-call timeout/kill freeing the executor, timeout/cancel/lease-loss force kill, `run_once()` timeout/kill, fenced proxied write kills a child that catches `LeaseLost`, stale isolated worker cannot resume on an old approval, approval pause/resume and content binding, wrong effect close parks `unknown` without checkpoint, crash after publish, real crash right after atomic end (retry verifies, no duplicate), approval crash recovery, checkpoint resume after crash |
+| `tests/test_uncertain_effects.py` | fail/timeout/reclaim/release with open marker → `unknown`, no retries, persisted reclaim count, cancel-aware unknown parking, resolve succeeded/failed/retry clearing flags/errors, `UncertainOutcome`, requeue refusal for unknown/running/open markers, cleared marker retries normally, atomic end+checkpoint fencing/validation, strict matching-marker close (store and context), invalid effect-name begin rejected in context, event-log privacy canaries |
+| `tests/test_isolated_handlers.py` | real child processes: happy path, noisy stdout, proxied external calls, non-blocking external-call timeout and cancellation killing and freeing the executor, timeout/cancel/lease-loss force kill, `run_once()` timeout/kill, fenced proxied write kills a child that catches `LeaseLost`, stale isolated worker cannot resume on an old approval, approval pause/resume and content binding, wrong effect close parks `unknown` without checkpoint, invalid effect-name begin rejected, crash after publish, real crash right after atomic end (retry verifies, no duplicate), approval crash recovery, checkpoint resume after crash |
 | `tests/test_agent_integration.py` | CLI end-to-end with worker processes hard-killed mid-publish and mid-page-walk, reaper parking `unknown`, approval round-trip and denial, resolve outcomes |
 
 All four files run in the default CI test step (they are deliberately not
@@ -621,8 +631,9 @@ marked `crash`), and use fake data only.
 * `0.2.0-alpha` (`0.2.0a0` on PyPI) is the first release containing this
   integration surface. `0.2.0-alpha.1` (`0.2.0a1` on PyPI) is the follow-up
   release containing the `0.2.0-alpha` audit fixes. `0.2.0-alpha.2`
-  (`0.2.0a2`) contains the `0.2.0-alpha.1` audit fixes (B1–B4): fenced
-  approval decisions, non-blocking isolated external proxy, strict
-  matching-marker close and `run_once()` parity.
+  (`0.2.0a2`) contains the `0.2.0-alpha.1` audit fixes (B1–B4) and the PR #5
+  self-audit follow-ups (C1–C4): fenced approval decisions, non-blocking
+  isolated external proxy, strict matching-marker close and `run_once()` parity
+  (full-batch lease tracking, pre-claim reclaim and isolated kill path).
 * While on `0.x`, minor versions may still change the CLI and storage schema;
   changes are recorded in [`CHANGELOG.md`](../CHANGELOG.md).

@@ -13,6 +13,10 @@ Section 6 records findings from the independent audit of the published
 on `main` for `0.2.0-alpha.2` (`0.2.0a2` once published); each entry records
 its regression test. The published `0.2.0a1` artifact still contains them.
 
+Section 7 records findings from the self-audit of PR #5 (the
+`0.2.0-alpha.2` changes before publication). They were reproduced against the
+PR branch, fixed in the same release, and each entry records its test.
+
 Section 3 lists design decisions that were made *up front* to avoid a class of
 defect — they are not included above, because nothing was ever broken by them.
 
@@ -809,3 +813,82 @@ Pinned by
 `tests/test_isolated_handlers.py::test_isolated_run_once_enforces_timeout_and_kills_child`,
 where a child sleeping for 2 s with a 200 ms task timeout is killed promptly
 and `run_once()` returns well before the handler would finish.
+
+---
+
+## 7. PR #5 self-audit findings (C1–C4)
+
+Self-audit of the `0.2.0-alpha.2` changes on PR #5 (B1–B4 fixes above) found
+three remaining gaps in the new `run_once()` parity and effect-name validation.
+All are fixed in `0.2.0-alpha.2` before publication.
+
+### C1 — `run_once()` tracked batch claims only when each task started *(Medium, fixed in 0.2.0-alpha.2)*
+
+The new `run_once()` support threads were started after `store.claim()`
+returned a whole batch, but each claim was added to `_state.inflight` only
+inside the execution loop, immediately before its handler ran. With
+`threads > 1` and `batch > 1`, claims still queued behind the first inline
+handler were therefore invisible to the heartbeat and timeout logic while the
+reaper could see their leases. A task claimed at the start of a batch longer
+than its lease could be reclaimed while waiting, then executed with a stale
+token and fenced out (consuming a reclaim and leaving the task pending).
+Reproduced with two claimed tasks, a 250 ms lease and an 800 ms first handler:
+the second task was reclaimed (`fenced_out=1`, `reclaims=1`) before execution.
+
+Fix: track every claimed task before starting the heartbeat/reaper support
+threads, execute the already-tracked items inline, and untrack leftovers in
+`finally`. The heartbeat now renews every lease in the batch and task timeouts
+apply to queued claims consistently.
+
+Pinned by
+`tests/test_worker.py::test_run_once_batch_keeps_later_claims_leased`.
+
+### C2 — `run_once()` skipped reaping when the initial claim was empty *(Low, fixed in 0.2.0-alpha.2)*
+
+`run_once()` returned early when `store.claim()` returned no claims, which is
+exactly what happens when the only task is `running` under an expired lease
+from a dead worker (`claim()` only selects `pending` rows). Because no support
+reaper was started, repeated `run_once()` calls returned `0` forever and never
+recovered the expired task, unlike `run()`. The test drain helper had hidden
+this by calling `store.reclaim_expired()` itself.
+
+Fix: `run_once()` runs one `reclaim_expired()` pass before claiming (and
+counts the result in `stats.reclaims`), then claims and executes as before.
+A reclaimed expired task becomes claimable and is processed in the same call.
+
+Pinned by
+`tests/test_worker.py::test_run_once_reclaims_expired_leases_before_claiming`.
+
+### C3 — `begin_uncertain_effect()` name-validation and error parity *(Low, fixed in 0.2.0-alpha.2)*
+
+The store rejected empty, whitespace and non-string effect names for both
+`begin_uncertain_effect()` and `end_uncertain_effect()`, but the begin path was
+less strict around the boundary: `ExecutionContext.begin_uncertain_effect()`
+let the store's `ValueError` escape unwrapped (while `end_uncertain_effect()`
+and the docs describe `HandlerError` in context), and the isolated parent
+coerced the frame's effect name with `str(msg.get("effect", ""))`, so a child
+passing `123` or `None` produced a valid marker named `"123"`/`"None"` while
+the in-process context rejected it. The isolated child now validates the name
+locally, the parent validates the raw value and wraps errors as `HandlerError`,
+and `ExecutionContext` wraps `TypeError`/`ValueError`/`RecursionError` from
+`begin_uncertain_effect()` as `HandlerError`.
+
+Pinned by
+`tests/test_uncertain_effects.py::test_context_begin_uncertain_effect_invalid_name_raises_handler_error`
+and
+`tests/test_isolated_handlers.py::test_isolated_begin_invalid_effect_name_is_rejected`.
+
+### C4 — Cancellation was forwarded to an isolated child instead of killing it *(Medium, fixed in 0.2.0-alpha.2)*
+
+When the parent loop of an isolated handler observed cancellation while proxying
+`call_external()` (or another request), the `except TaskCancelled` path treated
+it like an ordinary handler exception and sent an error frame back to the child.
+A child blocked in a proxied external call was not terminated by the parent's
+`finally: proc.kill()` while it could catch the `TaskCancelled` error and keep
+running side effects, unlike lease loss which was already re-raised. The parent
+now re-raises any `TaskCancelled` that is not an `ApprovalDenied` decision, so
+the loop exits and the child is force-killed immediately; `ApprovalDenied` is
+still forwarded as a handler-visible error from `require_approval()`.
+
+Pinned by
+`tests/test_isolated_handlers.py::test_cancel_kills_child_blocked_in_proxied_external_call`.

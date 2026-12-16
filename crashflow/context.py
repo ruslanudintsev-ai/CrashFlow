@@ -221,13 +221,17 @@ class ExecutionContext:
         self.check()
         if self._store is None:
             raise HandlerError("uncertain effects require a handler context bound to a store")
-        if not self._store.begin_uncertain_effect(
-            self.task_id,
-            self.fencing_token,
-            effect,
-            details=details,
-            worker_id=self.worker_id,
-        ):
+        try:
+            began = self._store.begin_uncertain_effect(
+                self.task_id,
+                self.fencing_token,
+                effect,
+                details=details,
+                worker_id=self.worker_id,
+            )
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise HandlerError(str(exc)) from exc
+        if not began:
             self.lease.mark_lost()
             raise LeaseLost(
                 f"lease for task {self.task_id!r} was lost while marking effect {effect!r}"

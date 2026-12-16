@@ -524,6 +524,30 @@ def test_context_end_uncertain_effect_wrong_name_cannot_write_checkpoint(store):
     assert store.uncertain_effects("t") == []
 
 
+def test_context_begin_uncertain_effect_invalid_name_raises_handler_error(store):
+    store.add_task(spec("t"))
+    claim = store.claim("w1")[0]
+    ctx = ExecutionContext(
+        task_id="t",
+        task_type="noop",
+        payload={},
+        attempt=claim.attempt,
+        runs=claim.runs,
+        fencing_token=claim.fencing_token,
+        idempotency_key="task:t",
+        worker_id="w1",
+        lease_ms=10_000,
+        lease=LeaseState("t", claim.fencing_token),
+        clock=store.clock,
+        store=store,
+    )
+    for bad in ("", "   ", 123, None):
+        with pytest.raises(HandlerError, match="effect name"):
+            ctx.begin_uncertain_effect(bad)  # type: ignore[arg-type]
+    assert store.uncertain_effects("t") == []
+    assert store.load_checkpoint("t") == {}
+
+
 # --------------------------------------------------- event log privacy canaries
 
 

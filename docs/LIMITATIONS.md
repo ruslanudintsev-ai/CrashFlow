@@ -180,10 +180,11 @@ on systems CrashFlow does not control.
   request that already reached the remote service. Use receiver guarantees or
   an uncertain-effect marker for non-idempotent calls.
 * **Isolated force-stop and task timeouts also apply to `run_once()`.** Both
-  `run()` and `run_once()` run heartbeat/timeout, lease-loss polling, reaping
-  and child-kill support; `run_once()` starts short-lived support threads for
-  its single batch and still returns only after its claimed tasks finish or
-  time out.
+  `run()` and `run_once()` track every claimed task, run reclaim passes,
+  heartbeat/timeout enforcement, lease-loss/cancellation polling and
+  child-kill support; `run_once()` starts short-lived support threads for its
+  single batch and still returns only after its claimed tasks finish or time
+  out.
 * **Checkpoints are hints, not proof.** A checkpoint records what the handler
   saved; after a crash the handler must still verify external state before
   trusting it or repeating a non-idempotent action.
@@ -193,12 +194,13 @@ on systems CrashFlow does not control.
   while saving the checkpoint in one transaction. A wrong or empty effect name,
   missing marker or stale lease raises (in-process/isolated `HandlerError`,
   store `ValueError`) without changing `ctx.state` or the stored checkpoint;
-  an open marker left behind still parks the task `unknown`. Calling
-  `end_uncertain_effect(effect)` without a state and then `save_state()`
-  separately still has a crash window between the two writes; pass the
-  confirmed state to `end_uncertain_effect`. A crash *during* the external
-  action, before the marker is closed, always leaves the marker open and parks
-  the task `unknown`.
+  an open marker left behind still parks the task `unknown`. `begin_uncertain_effect`
+  applies the same non-empty string name rule and raises the same error types.
+  Calling `end_uncertain_effect(effect)` without a state and then
+  `save_state()` separately still has a crash window between the two writes;
+  pass the confirmed state to `end_uncertain_effect`. A crash *during* the
+  external action, before the marker is closed, always leaves the marker open
+  and parks the task `unknown`.
 * **`PermanentError` clears markers.** Raising it while an external action may
   still have happened discards the reconciliation marker and fails the task.
   Handlers must only raise it when the outcome is definitively known to be

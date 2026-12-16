@@ -265,6 +265,8 @@ class _RemoteContext:
         )
 
     def begin_uncertain_effect(self, effect: str, details: dict | None = None) -> None:
+        if not isinstance(effect, str) or not effect.strip():
+            raise HandlerError("effect name must be non-empty")
         self._rpc({"op": "begin_effect", "effect": effect, "details": details or {}})
 
     def end_uncertain_effect(self, effect: str, state: Any = None) -> None:
@@ -276,6 +278,8 @@ class _RemoteContext:
             except (TypeError, ValueError, RecursionError) as exc:
                 raise HandlerError(f"checkpoint is not JSON-serialisable: {exc}") from exc
             frame["state"] = state
+        if not isinstance(effect, str) or not effect.strip():
+            raise HandlerError("effect name must be non-empty")
         self._rpc(frame)
         if has_state:
             self.state = state

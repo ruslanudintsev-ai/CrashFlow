@@ -34,20 +34,33 @@ PEP 440 normalises the version to `0.2.0a2`; install with
   returning `True` or writing a checkpoint when no marker matches. An invalid
   or non-serialisable checkpoint leaves `ctx.state`, the stored checkpoint and
   the open marker unchanged, both in-process and across the isolated protocol.
+- **Effect-name validation parity.** `begin_uncertain_effect()` also rejects
+  empty, whitespace or non-string names with `HandlerError` in-process and in
+  isolated children (store: `ValueError`); the isolated proxy no longer
+  stringifies a non-string name into an accepted marker name.
 - **`Worker.run_once()` parity.** `run_once()` now runs heartbeat/timeout
   enforcement, cancellation/lease-loss polling and the reaper for the duration
   of the batch, so task timeouts, lease loss and isolated-child force-kills
-  behave the same as under `run()`.
+  behave the same as under `run()`. It also tracks every task in a claimed
+  batch before execution (so heartbeat renews every lease in the batch) and
+  runs a reclaim pass before claiming, so an expired lease from a dead worker
+  is recovered even when the call would otherwise return `0`.
+- **Isolated cancellation kill path.** Cancellation observed while proxying
+  `call_external()` is re-raised like lease loss instead of being sent back to
+  the child as a catchable error, so the child is killed immediately;
+  `ApprovalDenied` from `require_approval()` is still forwarded to the child.
 - **Wheel smoke script cleanup on Windows.** `scripts/wheel_agent_smoke.py`
   closes its SQLite database before the temporary directory exits, so the
   package smoke check succeeds on Windows as well as POSIX.
 
 ### Quality
 
-- 8 new regression tests (380 total) covering fenced approval decisions at
-  store, in-process worker and isolated-child levels; external-call timeout
-  killing and executor release; `run_once()` timeout/kill; and missing-marker
-  close behavior in-process, in the store and in an isolated child.
+- 13 new regression tests (385 total) covering fenced approval decisions at
+  store, in-process worker and isolated-child levels; external-call
+  timeout/cancellation killing and executor release; `run_once()` timeout/kill,
+  batch lease tracking and pre-claim reaping; missing-marker close behavior
+  in-process, in the store and in an isolated child; and effect-name
+  validation in-process and in an isolated child.
 
 ## [0.2.0-alpha.1] - 2026-12-15
 

@@ -202,6 +202,10 @@ class Worker:
         free = max(0, self.config.threads - len(self._state.inflight))
         if free <= 0:
             return 0
+        # Reap before claiming so expired leases from dead workers are recovered
+        # even when this call would otherwise have nothing claimable, matching
+        # the reaper that runs under ``run()``.
+        self.stats.reclaims += self.store.reclaim_expired()
         claims = self.store.claim(
             self.config.worker_id,
             limit=min(self.config.batch, free),
@@ -210,6 +214,10 @@ class Worker:
         )
         if not claims:
             return 0
+        items: list[_Inflight] = []
+        for claim in claims:
+            self.stats.claimed += 1
+            items.append(self._track(claim))
         support_stop = threading.Event()
         support_threads: list[threading.Thread] = []
         for name, target in (
@@ -226,15 +234,16 @@ class Worker:
             support_threads.append(thread)
         processed = 0
         try:
-            for claim in claims:
-                self.stats.claimed += 1
-                self._execute(self._track(claim))
+            for item in items:
+                self._execute(item)
                 processed += 1
             return processed
         finally:
             support_stop.set()
             for thread in support_threads:
                 thread.join(timeout=1.0)
+            for item in items:
+                self._untrack(item.claim.id, item)
 
     # ------------------------------------------------------------------- threads
 
@@ -594,6 +603,14 @@ class Worker:
                     # instead of telling it, so it cannot swallow the error and
                     # keep performing side effects.
                     raise
+                except TaskCancelled as exc:
+                    # Worker-side cancellation must also kill the child
+                    # immediately; ApprovalDenied is a handler-visible decision
+                    # raised by require_approval and is forwarded normally.
+                    if not isinstance(exc, ApprovalDenied):
+                        raise
+                    _send({"ok": False, **error_payload(exc)})
+                    continue
                 except Exception as exc:
                     # Handler-side exceptions (external failures, approval
                     # requests, ...) travel back to the child so its own
@@ -691,13 +708,17 @@ class Worker:
                 raise LeaseLost(f"lease for task {claim.id!r} was lost")
             return None
         if op == "begin_effect":
-            if not self.store.begin_uncertain_effect(
-                claim.id,
-                claim.fencing_token,
-                str(msg.get("effect", "")),
-                details=msg.get("details") or {},
-                worker_id=worker_id,
-            ):
+            try:
+                began = self.store.begin_uncertain_effect(
+                    claim.id,
+                    claim.fencing_token,
+                    msg.get("effect"),
+                    details=msg.get("details") or {},
+                    worker_id=worker_id,
+                )
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise HandlerError(str(exc)) from exc
+            if not began:
                 inflight.lease.mark_lost()
                 raise LeaseLost(f"lease for task {claim.id!r} was lost")
             return None
@@ -709,7 +730,7 @@ class Worker:
                 ended = self.store.end_uncertain_effect(
                     claim.id,
                     claim.fencing_token,
-                    str(msg.get("effect", "")),
+                    msg.get("effect"),
                     **kwargs,
                     worker_id=worker_id,
                 )
